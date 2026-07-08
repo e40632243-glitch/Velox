@@ -30,6 +30,8 @@ public class FriendsView extends VBox implements FriendsClient.Listener {
     private final Map<String, List<Dm>> conversations = new LinkedHashMap<>();
 
     private final VBox friendList = new VBox(6);
+    private final VBox requestsBox = new VBox(6);
+    private final VBox requestsSection = new VBox(6);
     private final VBox messages = new VBox(6);
     private final ScrollPane messageScroll = new ScrollPane(messages);
     private final TextField dmField = new TextField();
@@ -68,14 +70,24 @@ public class FriendsView extends VBox implements FriendsClient.Listener {
         addField.setOnAction(e -> add.run());
         HBox addRow = new HBox(8, addField, addBtn);
 
+        // Pending friend requests (hidden until there are any).
+        Label reqHeader = new Label("FRIEND REQUESTS");
+        reqHeader.getStyleClass().add("section-label");
+        requestsSection.getChildren().addAll(reqHeader, requestsBox);
+        requestsSection.setVisible(false);
+        requestsSection.setManaged(false);
+
+        Label friendsHeader = new Label("FRIENDS");
+        friendsHeader.getStyleClass().add("section-label");
+
         ScrollPane listScroll = new ScrollPane(friendList);
         listScroll.setFitToWidth(true);
         listScroll.getStyleClass().add("content-scroll");
         VBox.setVgrow(listScroll, Priority.ALWAYS);
 
-        VBox left = new VBox(10, addRow, listScroll);
-        left.setPrefWidth(260);
-        left.setMinWidth(260);
+        VBox left = new VBox(10, addRow, requestsSection, friendsHeader, listScroll);
+        left.setPrefWidth(280);
+        left.setMinWidth(280);
 
         // ── Right: conversation ──────────────────────────────────────────────
         chatHeader.getStyleClass().add("form-title");
@@ -167,6 +179,16 @@ public class FriendsView extends VBox implements FriendsClient.Listener {
         });
     }
 
+    @Override public void onRequests(List<FriendsClient.Request> requests) {
+        Platform.runLater(() -> {
+            requestsBox.getChildren().clear();
+            boolean any = requests != null && !requests.isEmpty();
+            requestsSection.setVisible(any);
+            requestsSection.setManaged(any);
+            if (any) for (var r : requests) requestsBox.getChildren().add(requestRow(r));
+        });
+    }
+
     @Override public void onDm(Dm dm) {
         Platform.runLater(() -> {
             String other = dm.out() ? dm.to() : dm.from();
@@ -179,6 +201,10 @@ public class FriendsView extends VBox implements FriendsClient.Listener {
         });
     }
 
+    @Override public void onInfo(String message) {
+        Platform.runLater(() -> Toast.show(message));
+    }
+
     @Override public void onError(String message) {
         Platform.runLater(() -> Toast.error(message));
     }
@@ -186,32 +212,79 @@ public class FriendsView extends VBox implements FriendsClient.Listener {
     // ── Rendering ─────────────────────────────────────────────────────────────
 
     private HBox friendRow(Friend f) {
-        Label dot = new Label("●");
-        dot.setStyle("-fx-font-size: 10px; -fx-text-fill: "
-                + (f.online() ? "#22c55e" : "#555") + ";");
+        StackPane avatar = avatar(f.uuid(), f.online());
+
         Label name = new Label(f.name());
         name.getStyleClass().add("inst-name");
         Label sub = new Label(f.online()
                 ? ("playing".equals(f.state()) && !f.detail().isBlank()
-                        ? "Playing " + f.detail() : "Online")
+                        ? "🎮 " + f.detail() : "● Online")
                 : "Offline");
         sub.getStyleClass().add("inst-ver");
+        if (f.online()) sub.setStyle("-fx-text-fill: #22c55e;");
         VBox text = new VBox(1, name, sub);
         HBox.setHgrow(text, Priority.ALWAYS);
 
         Button remove = new Button("✕");
         remove.setStyle("-fx-background-color: transparent; -fx-text-fill: #555; "
                 + "-fx-border-width: 0; -fx-cursor: hand;");
+        javafx.scene.control.Tooltip.install(remove,
+                new javafx.scene.control.Tooltip("Remove friend"));
         remove.setOnAction(e -> client.removeFriend(f.uuid()));
 
-        HBox row = new HBox(10, dot, text, remove);
+        HBox row = new HBox(10, avatar, text, remove);
         row.setAlignment(Pos.CENTER_LEFT);
         row.getStyleClass().add("instance-card");
-        row.setPadding(new Insets(10, 12, 10, 12));
+        row.setPadding(new Insets(9, 12, 9, 10));
         row.setStyle("-fx-cursor: hand;");
         row.setOnMouseClicked(e -> selectFriend(f));
         if (f.uuid().equals(selectedUuid)) row.getStyleClass().add("instance-card-active");
         return row;
+    }
+
+    private HBox requestRow(FriendsClient.Request r) {
+        StackPane avatar = avatar(r.uuid(), false);
+        Label name = new Label(r.name());
+        name.getStyleClass().add("inst-name");
+        Label sub = new Label("wants to be friends");
+        sub.getStyleClass().add("inst-ver");
+        VBox text = new VBox(1, name, sub);
+        HBox.setHgrow(text, Priority.ALWAYS);
+
+        Button accept = new Button("✓");
+        accept.getStyleClass().add("launch-btn");
+        javafx.scene.control.Tooltip.install(accept, new javafx.scene.control.Tooltip("Accept"));
+        accept.setOnAction(e -> client.acceptRequest(r.uuid()));
+
+        Button decline = new Button("✕");
+        decline.getStyleClass().add("filter-btn");
+        javafx.scene.control.Tooltip.install(decline, new javafx.scene.control.Tooltip("Decline"));
+        decline.setOnAction(e -> client.declineRequest(r.uuid()));
+
+        HBox row = new HBox(8, avatar, text, accept, decline);
+        row.setAlignment(Pos.CENTER_LEFT);
+        row.getStyleClass().add("instance-card");
+        row.setPadding(new Insets(9, 10, 9, 10));
+        return row;
+    }
+
+    /** Minecraft head avatar (Crafatar) with a coloured presence ring. */
+    private StackPane avatar(String uuid, boolean online) {
+        StackPane wrap = new StackPane();
+        wrap.setMinSize(34, 34);
+        wrap.setMaxSize(34, 34);
+        try {
+            javafx.scene.image.ImageView head = new javafx.scene.image.ImageView(
+                    new javafx.scene.image.Image(
+                            "https://crafatar.com/avatars/" + uuid + "?size=32&overlay",
+                            32, 32, true, false, true));
+            head.setFitWidth(30);
+            head.setFitHeight(30);
+            wrap.getChildren().add(head);
+        } catch (Exception ignored) {}
+        wrap.setStyle("-fx-border-color: " + (online ? "#22c55e" : "#333")
+                + "; -fx-border-width: 2px; -fx-border-radius: 6px; -fx-background-radius: 6px;");
+        return wrap;
     }
 
     private void selectFriend(Friend f) {

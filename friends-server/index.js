@@ -36,8 +36,30 @@ function save() {
 const online = new Map();   // uuid -> ws
 const presence = new Map(); // uuid -> { state, detail }
 
+if (!store.requests) store.requests = {}; // toUuid -> [fromUuid] pending requests
 function friendsOf(uuid) { return store.friends[uuid] || (store.friends[uuid] = []); }
+function requestsOf(uuid) { return store.requests[uuid] || (store.requests[uuid] = []); }
 function nameOf(uuid) { return store.names[uuid] || uuid.slice(0, 8); }
+
+function requestsPayload(uuid) {
+  return { t: 'requests', requests: requestsOf(uuid).map(fu => ({ uuid: fu, name: nameOf(fu) })) };
+}
+
+// Create a mutual friendship (accept path), clear any pending request, notify both.
+function befriend(meUuid, otherUuid) {
+  if (!friendsOf(meUuid).includes(otherUuid)) friendsOf(meUuid).push(otherUuid);
+  if (!friendsOf(otherUuid).includes(meUuid)) friendsOf(otherUuid).push(meUuid);
+  store.requests[meUuid] = requestsOf(meUuid).filter(u => u !== otherUuid);
+  store.requests[otherUuid] = requestsOf(otherUuid).filter(u => u !== meUuid);
+  save();
+  const meWs = online.get(meUuid);
+  if (meWs) { send(meWs, friendListPayload(meUuid)); send(meWs, requestsPayload(meUuid)); }
+  const otherWs = online.get(otherUuid);
+  if (otherWs) {
+    send(otherWs, friendListPayload(otherUuid));
+    send(otherWs, { t: 'info', message: nameOf(meUuid) + ' accepted your friend request.' });
+  }
+}
 
 function send(ws, obj) {
   try { ws.send(JSON.stringify(obj)); } catch (e) { /* socket closing */ }
@@ -140,6 +162,7 @@ wss.on('connection', ws => {
 
       send(ws, { t: 'hello_ok', uuid: m.uuid, name: nameOf(m.uuid) });
       send(ws, friendListPayload(m.uuid));
+      send(ws, requestsPayload(m.uuid));
 
       // Flush any DMs that arrived while offline.
       const q = store.queue[m.uuid] || [];
@@ -154,22 +177,51 @@ wss.on('connection', ws => {
     if (!ws.uuid) return; // ignore anything before hello
 
     switch (m.t) {
+      // Send a friend REQUEST (not an instant add). The target accepts/declines.
       case 'add': {
         if (!m.name) return;
         const target = await resolveUser(m.name).catch(() => null);
         if (!target) { send(ws, { t: 'error', message: 'No player named "' + m.name + '".' }); return; }
         if (target.uuid === ws.uuid) { send(ws, { t: 'error', message: "You can't add yourself." }); return; }
-        const list = friendsOf(ws.uuid);
-        if (!list.includes(target.uuid)) list.push(target.uuid);
         store.names[target.uuid] = target.name;
+        if (friendsOf(ws.uuid).includes(target.uuid)) {
+          send(ws, { t: 'error', message: "You're already friends with " + target.name + '.' });
+          break;
+        }
+        // If they already requested us, adding them back just accepts it.
+        if (requestsOf(ws.uuid).includes(target.uuid)) {
+          befriend(ws.uuid, target.uuid);
+          break;
+        }
+        const pend = requestsOf(target.uuid);
+        if (!pend.includes(ws.uuid)) pend.push(ws.uuid);
         save();
-        send(ws, friendListPayload(ws.uuid));
+        send(ws, { t: 'info', message: 'Friend request sent to ' + target.name + '.' });
+        const tws = online.get(target.uuid);
+        if (tws) {
+          send(tws, requestsPayload(target.uuid));
+          send(tws, { t: 'info', message: nameOf(ws.uuid) + ' sent you a friend request.' });
+        }
+        break;
+      }
+      case 'accept': {
+        if (m.uuid && requestsOf(ws.uuid).includes(m.uuid)) befriend(ws.uuid, m.uuid);
+        break;
+      }
+      case 'decline': {
+        store.requests[ws.uuid] = requestsOf(ws.uuid).filter(u => u !== m.uuid);
+        save();
+        send(ws, requestsPayload(ws.uuid));
         break;
       }
       case 'remove': {
+        // Unfriend both directions.
         store.friends[ws.uuid] = friendsOf(ws.uuid).filter(u => u !== m.uuid);
+        store.friends[m.uuid] = friendsOf(m.uuid).filter(u => u !== ws.uuid);
         save();
         send(ws, friendListPayload(ws.uuid));
+        const other = online.get(m.uuid);
+        if (other) send(other, friendListPayload(m.uuid));
         break;
       }
       case 'presence': {

@@ -41,15 +41,18 @@ public final class FriendsClient {
      * this once (edit this constant before building, OR deploy and paste the URL
      * into Settings → Friends). Empty = friends dormant until a URL is set.
      */
-    public static final String DEFAULT_SERVER_URL = "";
+    public static final String DEFAULT_SERVER_URL = "wss://velox-43nf.onrender.com";
 
     public record Friend(String uuid, String name, boolean online, String state, String detail) {}
     public record Dm(String from, String fromName, String to, String text, long ts, boolean out) {}
+    public record Request(String uuid, String name) {}
 
     public interface Listener {
         void onConnected(boolean connected);
         void onFriends(List<Friend> friends);
+        void onRequests(List<Request> requests);
         void onDm(Dm dm);
+        void onInfo(String message);
         void onError(String message);
     }
 
@@ -147,8 +150,10 @@ public final class FriendsClient {
 
     // ── Outgoing ────────────────────────────────────────────────────────────────
 
-    public void addFriend(String username) { send(msg("add").putStr("name", username)); }
-    public void removeFriend(String uuid)   { send(msg("remove").putStr("uuid", uuid)); }
+    public void addFriend(String username)  { send(msg("add").putStr("name", username)); }
+    public void acceptRequest(String uuid)  { send(msg("accept").putStr("uuid", uuid)); }
+    public void declineRequest(String uuid) { send(msg("decline").putStr("uuid", uuid)); }
+    public void removeFriend(String uuid)    { send(msg("remove").putStr("uuid", uuid)); }
     public void sendDm(String to, String text) {
         send(msg("dm").putStr("to", to).putStr("text", text));
     }
@@ -264,12 +269,22 @@ public final class FriendsClient {
                 }
                 if (listener != null) listener.onFriends(currentFriends());
             }
+            case "requests" -> {
+                List<Request> reqs = new ArrayList<>();
+                JsonArray arr = m.getAsJsonArray("requests");
+                for (int i = 0; i < arr.size(); i++) {
+                    JsonObject r = arr.get(i).getAsJsonObject();
+                    reqs.add(new Request(str(r, "uuid"), str(r, "name")));
+                }
+                if (listener != null) listener.onRequests(reqs);
+            }
             case "dm" -> {
                 if (listener != null)
                     listener.onDm(new Dm(str(m, "from"), str(m, "fromName"), str(m, "to"),
                             str(m, "text"), m.has("ts") ? m.get("ts").getAsLong() : 0,
                             m.has("out") && m.get("out").getAsBoolean()));
             }
+            case "info"  -> { if (listener != null) listener.onInfo(str(m, "message")); }
             case "error" -> { if (listener != null) listener.onError(str(m, "message")); }
             default -> { /* hello_ok etc. */ }
         }
