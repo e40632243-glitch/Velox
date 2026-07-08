@@ -3,11 +3,9 @@ package gg.velox.launcher.game;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import gg.velox.launcher.util.Http;
 
 import java.io.*;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.*;
 import java.util.function.Consumer;
@@ -18,9 +16,6 @@ public class JavaManager {
 
     private static final Path JAVA_DIR =
             Paths.get(System.getProperty("user.home"), ".velox", "java");
-    private static final HttpClient http = HttpClient.newBuilder()
-            .followRedirects(java.net.http.HttpClient.Redirect.ALWAYS)
-            .build();
 
     public static String resolveJava(int majorVersion, Consumer<String> onProgress)
             throws IOException, InterruptedException {
@@ -54,13 +49,8 @@ public class JavaManager {
         Files.deleteIfExists(zipPath);
 
         // Download directly to file, following redirects
-        HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .header("User-Agent", "VeloxLauncher/1.0")
-                .GET()
-                .build();
-
-        HttpResponse<Path> resp = http.send(req, HttpResponse.BodyHandlers.ofFile(zipPath));
+        Http.client().send(Http.request(url).GET().build(),
+                HttpResponse.BodyHandlers.ofFile(zipPath));
         long size = Files.size(zipPath);
         onProgress.accept("Downloaded " + (size / 1024 / 1024) + " MB");
 
@@ -70,11 +60,17 @@ public class JavaManager {
             throw new RuntimeException("Java download failed (got " + size + " bytes): " + body);
         }
 
-        // Extract
+        // Extract to a temp sibling first, then move into place — a crash or
+        // disk-full mid-extract must not leave a half-JDK that passes the
+        // "bin/java.exe exists" cache check forever.
         onProgress.accept("Extracting Java " + majorVersion + "...");
-        Files.createDirectories(javaHome);
-        extractZip(zipPath, javaHome);
+        Path staging = JAVA_DIR.resolve("jdk-" + majorVersion + ".extracting");
+        deleteRecursively(staging);
+        Files.createDirectories(staging);
+        extractZip(zipPath, staging);
         Files.deleteIfExists(zipPath);
+        deleteRecursively(javaHome); // clear any earlier partial extraction
+        Files.move(staging, javaHome);
 
         // Find java.exe anywhere inside extracted dir
         Path found = findJavaExe(javaHome);
@@ -96,13 +92,7 @@ public class JavaManager {
             throws IOException, InterruptedException {
         String api = "https://api.adoptium.net/v3/assets/latest/" + majorVersion
                 + "/hotspot?architecture=x64&image_type=jdk&os=windows&vendor=eclipse";
-        HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(api))
-                .header("User-Agent", "VeloxLauncher/1.0")
-                .GET()
-                .build();
-        HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString());
-        JsonArray arr = JsonParser.parseString(resp.body()).getAsJsonArray();
+        JsonArray arr = JsonParser.parseString(Http.getString(api)).getAsJsonArray();
         if (arr.isEmpty())
             throw new RuntimeException("Adoptium has no Java " + majorVersion + " for windows/x64");
         JsonObject binary = arr.get(0).getAsJsonObject().getAsJsonObject("binary");
@@ -124,18 +114,40 @@ public class JavaManager {
             if (!dir.exists()) continue;
             // root itself might be the JDK
             File direct = new File(dir, "bin\\java.exe");
-            if (direct.exists() && root.contains(String.valueOf(majorVersion)))
+            if (direct.exists() && majorVersionFromName(dir.getName()) == majorVersion)
                 return direct.getAbsolutePath();
             // subdirectories
             File[] children = dir.listFiles();
             if (children == null) continue;
             for (File child : children) {
                 File exe = new File(child, "bin\\java.exe");
-                if (exe.exists() && child.getName().contains(String.valueOf(majorVersion)))
+                if (exe.exists() && majorVersionFromName(child.getName()) == majorVersion)
                     return exe.getAbsolutePath();
             }
         }
         return null;
+    }
+
+    /**
+     * Extract the Java major version from an install-directory name, e.g.
+     * {@code jdk-17.0.8} → 17, {@code jdk1.8.0_301} → 8, {@code ms-21.0.11} → 21,
+     * {@code temurin-8u392} → 8. Returns -1 if no version is recognizable.
+     * A naive {@code contains("8")} used to match {@code jdk-18} for Java 8 and
+     * launch old Minecraft on a hopelessly new JVM.
+     */
+    static int majorVersionFromName(String name) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("(?:^|[^0-9.])((?:1\\.)?[0-9]+)").matcher(name);
+        while (m.find()) {
+            String v = m.group(1);
+            try {
+                int major = v.startsWith("1.")
+                        ? Integer.parseInt(v.substring(2))   // legacy "1.8" scheme
+                        : Integer.parseInt(v);
+                if (major >= 5 && major <= 99) return major; // plausible Java majors only
+            } catch (NumberFormatException ignored) {}
+        }
+        return -1;
     }
 
     private static void extractZip(Path zipFile, Path targetDir) throws IOException {
@@ -162,6 +174,15 @@ public class JavaManager {
                 }
                 zis.closeEntry();
             }
+        }
+    }
+
+    private static void deleteRecursively(Path root) throws IOException {
+        if (!Files.exists(root)) return;
+        try (var walk = Files.walk(root)) {
+            walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                try { Files.delete(p); } catch (IOException ignored) {}
+            });
         }
     }
 

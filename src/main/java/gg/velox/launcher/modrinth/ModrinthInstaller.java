@@ -5,22 +5,17 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import gg.velox.launcher.game.Instance;
 import gg.velox.launcher.game.InstanceManager;
+import gg.velox.launcher.util.Downloader;
 
 import java.io.*;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.file.*;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.Consumer;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 public class ModrinthInstaller {
-
-    private static final HttpClient http = HttpClient.newBuilder()
-            .followRedirects(HttpClient.Redirect.ALWAYS)
-            .build();
 
     public static Instance install(ModrinthAPI.ModrinthProject project,
                                    ModrinthAPI.ModrinthVersion version,
@@ -33,30 +28,75 @@ public class ModrinthInstaller {
                 .findFirst()
                 .orElseThrow(() -> new RuntimeException("No .mrpack file found"));
 
-        // Use mc version and loader from the version metadata
         String mcVersion = version.gameVersions.isEmpty() ? "1.21.1" : version.gameVersions.get(0);
-        String loader = version.loaders.isEmpty() ? "vanilla" : version.loaders.get(0);
+        String loader    = version.loaders.isEmpty() ? "vanilla" : version.loaders.get(0);
 
-        // Create the instance
         Instance instance = new Instance(project.title, mcVersion, loader);
+        instance.modrinthProjectId = project.projectId;
+        instance.modrinthVersionId = version.versionId;
         Path instanceDir = Paths.get(instance.installPath);
         Files.createDirectories(instanceDir);
 
-        // Download .mrpack
+        downloadIcon(project, instance);
+
+        // Download the pack archive (verified against Modrinth's SHA-1).
         onProgress.accept("Downloading " + project.title + "...");
         Path mrpackPath = instanceDir.resolve("pack.mrpack");
-        downloadFile(mrpackFile.url, mrpackPath);
+        Downloader.fetch(new Downloader.Task(mrpackFile.url, mrpackPath, mrpackFile.sha1, mrpackFile.size));
 
-        // Process mrpack — reads index, downloads mods, copies overrides
-        // also fills in the real loader version from the index
         onProgress.accept("Reading modpack index...");
         processMrpack(mrpackPath, instanceDir, instance, onProgress);
         Files.deleteIfExists(mrpackPath);
 
-        // Save to instances list
         instanceManager.addInstance(instance);
         onProgress.accept("Done! \"" + project.title + "\" is ready to play.");
         return instance;
+    }
+
+    /**
+     * Update an existing Modrinth instance in place: the old {@code mods/} folder is
+     * replaced by the new pack's mod list, overrides are re-applied; worlds, options
+     * and other user data are untouched.
+     */
+    public static void update(Instance instance,
+                              ModrinthAPI.ModrinthVersion newVersion,
+                              InstanceManager instanceManager,
+                              Consumer<String> onProgress) throws Exception {
+
+        ModrinthAPI.ModrinthFile mrpackFile = newVersion.files.stream()
+                .filter(f -> f.primary || f.filename.endsWith(".mrpack"))
+                .findFirst()
+                .orElseThrow(() -> new RuntimeException("No .mrpack file found"));
+
+        Path instanceDir = Paths.get(instance.installPath);
+        Files.createDirectories(instanceDir);
+
+        onProgress.accept("Downloading update...");
+        Path mrpackPath = instanceDir.resolve("pack.mrpack");
+        Downloader.fetch(new Downloader.Task(mrpackFile.url, mrpackPath, mrpackFile.sha1, mrpackFile.size));
+
+        // Replace the pack-managed mods wholesale; leftovers from the old version
+        // would otherwise cause duplicate-mod crashes.
+        onProgress.accept("Removing old mods...");
+        deleteDirectory(instanceDir.resolve("mods"));
+
+        onProgress.accept("Installing new version...");
+        processMrpack(mrpackPath, instanceDir, instance, onProgress);
+        Files.deleteIfExists(mrpackPath);
+
+        if (!newVersion.gameVersions.isEmpty()) instance.mcVersion = newVersion.gameVersions.get(0);
+        instance.modrinthVersionId = newVersion.versionId;
+        instanceManager.updateInstance(instance);
+        onProgress.accept("Updated \"" + instance.name + "\" to " + newVersion.versionNumber);
+    }
+
+    private static void downloadIcon(ModrinthAPI.ModrinthProject project, Instance instance) {
+        if (project.iconUrl == null) return;
+        try {
+            Downloader.fetch(new Downloader.Task(project.iconUrl, instance.iconFile()));
+        } catch (Exception ignored) {
+            // Icon is cosmetic — never fail an install over it.
+        }
     }
 
     private static void processMrpack(Path mrpackPath, Path instanceDir,
@@ -64,15 +104,18 @@ public class ModrinthInstaller {
         Path tempDir = instanceDir.resolve(".mrpack-temp");
         Files.createDirectories(tempDir);
 
-        // Extract zip
+        // Extract zip (guard against zip-slip — fail hard on a malicious entry
+        // rather than silently skipping it).
         try (ZipInputStream zis = new ZipInputStream(
-                new BufferedInputStream(Files.newInputStream(mrpackPath)))) {
+                new BufferedInputStream(Files.newInputStream(mrpackPath), 65536))) {
             ZipEntry entry;
             while ((entry = zis.getNextEntry()) != null) {
                 Path out = tempDir.resolve(entry.getName()).normalize();
-                if (!out.startsWith(tempDir)) { zis.closeEntry(); continue; }
-                if (entry.isDirectory()) Files.createDirectories(out);
-                else {
+                if (!out.startsWith(tempDir))
+                    throw new IOException("Unsafe mrpack entry (zip-slip): " + entry.getName());
+                if (entry.isDirectory()) {
+                    Files.createDirectories(out);
+                } else {
                     Files.createDirectories(out.getParent());
                     Files.copy(zis, out, StandardCopyOption.REPLACE_EXISTING);
                 }
@@ -105,23 +148,32 @@ public class ModrinthInstaller {
             }
         }
 
-        // Download all mods listed in the index
+        // Queue every mod for a parallel, verified download (was sequential before).
         JsonArray files = index.getAsJsonArray("files");
-        int total = files.size(), done = 0;
-        onProgress.accept("Downloading mods: 0/" + total);
+        List<Downloader.Task> tasks = new ArrayList<>(files.size());
         for (int i = 0; i < files.size(); i++) {
             JsonObject file = files.get(i).getAsJsonObject();
-            String path = file.get("path").getAsString();
             JsonArray downloads = file.getAsJsonArray("downloads");
             if (downloads.isEmpty()) continue;
-            String url = downloads.get(0).getAsString();
-            Path dest = instanceDir.resolve(path.replace("/", File.separator));
-            Files.createDirectories(dest.getParent());
-            if (!Files.exists(dest)) downloadFile(url, dest);
-            done++;
-            if (done % 5 == 0 || done == total)
-                onProgress.accept("Downloading mods: " + done + "/" + total);
+
+            // The mrpack spec requires validating these paths — a malicious pack
+            // could otherwise write anywhere on disk via "path": "../../…".
+            String relPath = file.get("path").getAsString();
+            Path dest = instanceDir.resolve(relPath.replace("/", File.separator)).normalize();
+            if (!dest.startsWith(instanceDir.normalize()))
+                throw new IOException("Unsafe mrpack file path: " + relPath);
+            String sha1 = null;
+            if (file.has("hashes") && file.getAsJsonObject("hashes").has("sha1"))
+                sha1 = file.getAsJsonObject("hashes").get("sha1").getAsString();
+            long size = file.has("fileSize") ? file.get("fileSize").getAsLong() : -1;
+            tasks.add(new Downloader.Task(downloads.get(0).getAsString(), dest, sha1, size));
         }
+
+        int total = tasks.size();
+        onProgress.accept("Downloading mods: 0/" + total);
+        Downloader.fetchAll(tasks, (done, t) -> {
+            if (done % 5 == 0 || done == t) onProgress.accept("Downloading mods: " + done + "/" + t);
+        });
 
         // Copy overrides (configs, resource packs, etc.)
         Path overrides = tempDir.resolve("overrides");
@@ -130,17 +182,7 @@ public class ModrinthInstaller {
             copyDirectory(overrides, instanceDir);
         }
 
-        // Cleanup
         deleteDirectory(tempDir);
-    }
-
-    private static void downloadFile(String url, Path dest)
-            throws IOException, InterruptedException {
-        HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .header("User-Agent", "VeloxLauncher/1.0")
-                .GET().build();
-        http.send(req, HttpResponse.BodyHandlers.ofFile(dest));
     }
 
     private static void copyDirectory(Path src, Path dest) throws IOException {

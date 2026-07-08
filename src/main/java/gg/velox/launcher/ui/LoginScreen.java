@@ -60,23 +60,54 @@ public class LoginScreen extends VBox {
         statusLabel = new Label("Checking saved login...");
         statusLabel.getStyleClass().add("hero-meta");
 
-        devSkipButton = new Button("Skip Login (Dev)");
+        // Offline mode: singleplayer/dev play without a Microsoft account.
+        devSkipButton = new Button("Play offline");
         devSkipButton.getStyleClass().add("dev-skip-btn");
         devSkipButton.setVisible(false);
+
+        var prefs = java.util.prefs.Preferences.userRoot().node("gg.velox.launcher");
+        javafx.scene.control.TextField offlineName = new javafx.scene.control.TextField(
+                prefs.get("offline_name", "Player"));
+        offlineName.setPromptText("Username");
+        offlineName.setMaxWidth(180);
+
+        Button offlineGo = new Button("Go");
+        offlineGo.getStyleClass().add("launch-btn");
+
+        javafx.scene.layout.HBox offlineRow = new javafx.scene.layout.HBox(8, offlineName, offlineGo);
+        offlineRow.setAlignment(Pos.CENTER);
+        offlineRow.setVisible(false);
+        offlineRow.setManaged(false);
+
         devSkipButton.setOnAction(e -> {
-            MinecraftProfile fakeProfile = new MinecraftProfile(
-                    "DevTester",
-                    "00000000-0000-0000-0000-000000000000",
-                    "dev-fake-token",
-                    null,
-                    null
-            );
-            onLoginSuccess.accept(fakeProfile);
+            offlineRow.setVisible(true);
+            offlineRow.setManaged(true);
+            offlineName.requestFocus();
+            offlineName.selectAll();
         });
 
-        getChildren().addAll(logo, title, subtitle, loginButton, spinner, statusLabel, devSkipButton);
+        Runnable playOffline = () -> {
+            String name = offlineName.getText() == null ? "" : offlineName.getText().trim();
+            if (name.isEmpty() || !name.matches("\\w{1,16}")) {
+                statusLabel.setText("Username: 1-16 letters, numbers or _");
+                return;
+            }
+            prefs.put("offline_name", name);
+            // Same offline-UUID derivation vanilla servers use.
+            String uuid = java.util.UUID.nameUUIDFromBytes(
+                    ("OfflinePlayer:" + name).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+            onLoginSuccess.accept(new MinecraftProfile(name, uuid, "offline-token", null, null));
+        };
+        offlineGo.setOnAction(e -> playOffline.run());
+        offlineName.setOnAction(e -> playOffline.run());
 
-        new Thread(() -> trySilentLogin(onLoginSuccess), "silent-auth").start();
+        getChildren().addAll(logo, title, subtitle, loginButton, spinner, statusLabel,
+                devSkipButton, offlineRow);
+        Animations.staggerSlideUp(java.util.List.of(logo, title, subtitle, statusLabel));
+
+        Thread silentAuthThread = new Thread(() -> trySilentLogin(onLoginSuccess), "silent-auth");
+        silentAuthThread.setDaemon(true);
+        silentAuthThread.start();
     }
 
     private void trySilentLogin(Consumer<MinecraftProfile> onLoginSuccess) {
@@ -86,19 +117,26 @@ public class LoginScreen extends VBox {
             Platform.runLater(() -> statusLabel.setText("Signing in as " + cached.username + "..."));
 
             MicrosoftAuth auth = new MicrosoftAuth();
-            MinecraftProfile refreshed = auth.refresh(cached.refreshToken);
-
-            if (refreshed != null) {
-                Platform.runLater(() -> {
-                    statusLabel.setText("Signed in as " + refreshed.username);
-                    spinner.setVisible(false);
-                    onLoginSuccess.accept(refreshed);
-                });
-                return;
+            try {
+                MinecraftProfile refreshed = auth.refresh(cached.refreshToken);
+                if (refreshed != null) {
+                    Platform.runLater(() -> {
+                        statusLabel.setText("Signed in as " + refreshed.username);
+                        spinner.setVisible(false);
+                        onLoginSuccess.accept(refreshed);
+                    });
+                    return;
+                }
+                // Definitive rejection — the token is dead, drop the account.
+                Platform.runLater(() -> statusLabel.setText("Session expired — please sign in again."));
+                TokenCache.clear();
+            } catch (Exception transientFailure) {
+                // Network/service hiccup — keep the account, it's probably fine.
+                System.err.println("[LoginScreen] Silent refresh unavailable: "
+                        + transientFailure.getMessage());
+                Platform.runLater(() -> statusLabel.setText(
+                        "Couldn't reach Microsoft — check your connection, or play offline."));
             }
-
-            Platform.runLater(() -> statusLabel.setText("Session expired — please sign in again."));
-            TokenCache.clear();
         }
 
         Platform.runLater(() -> {

@@ -1,7 +1,10 @@
 package gg.velox.launcher.ui.views;
 
+import gg.velox.launcher.auth.MinecraftProfile;
 import gg.velox.launcher.game.Instance;
 import gg.velox.launcher.game.InstanceManager;
+import gg.velox.launcher.ui.Animations;
+import gg.velox.launcher.util.DiscordRPC;
 import javafx.animation.PauseTransition;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
@@ -42,17 +45,26 @@ public class ServersView extends VBox {
 
     private static final Path FAVORITES_FILE =
             Paths.get(System.getProperty("user.home"), ".velox", "favorites.json");
+    private static final Path CUSTOM_SERVERS_FILE =
+            Paths.get(System.getProperty("user.home"), ".velox", "custom-servers.json");
     private static final Gson gson = new GsonBuilder().setPrettyPrinting().create();
 
+    private final List<Server> customServers = new ArrayList<>();
     private Set<String> favorites = new HashSet<>();
-    private final InstanceManager instanceManager = new InstanceManager();
+    private final InstanceManager instanceManager = InstanceManager.shared();
     private String currentCategory = "All";
     private FlowPane grid;
+    private MinecraftProfile profile;
+    private ConsoleView consoleView;
+
+    public void setProfile(MinecraftProfile profile) { this.profile = profile; }
+    public void setConsoleView(ConsoleView consoleView) { this.consoleView = consoleView; }
 
     public ServersView() {
         setSpacing(20);
         setPadding(new Insets(24));
         loadFavorites();
+        loadCustomServers();
         build();
     }
 
@@ -64,6 +76,31 @@ public class ServersView extends VBox {
                 if (loaded != null) favorites = loaded;
             }
         } catch (IOException ignored) {}
+    }
+
+    private void loadCustomServers() {
+        try {
+            if (Files.exists(CUSTOM_SERVERS_FILE)) {
+                List<Server> loaded = gson.fromJson(Files.readString(CUSTOM_SERVERS_FILE),
+                        new TypeToken<List<Server>>(){}.getType());
+                customServers.clear();
+                if (loaded != null) customServers.addAll(loaded);
+            }
+        } catch (IOException ignored) {}
+    }
+
+    private void saveCustomServers() {
+        try {
+            Files.createDirectories(CUSTOM_SERVERS_FILE.getParent());
+            Files.writeString(CUSTOM_SERVERS_FILE, gson.toJson(customServers));
+        } catch (IOException ignored) {}
+    }
+
+    /** Built-in showcase servers plus everything the user added. */
+    private List<Server> allServers() {
+        List<Server> all = new ArrayList<>(SERVERS);
+        all.addAll(customServers);
+        return all;
     }
 
     private void saveFavorites() {
@@ -88,7 +125,7 @@ public class ServersView extends VBox {
 
         HBox filters = new HBox(8);
         filters.setAlignment(Pos.CENTER_LEFT);
-        String[] categories = {"All", "⭐ Favorites", "Mini-Games", "PvP", "RPG", "Survival", "Skyblock", "Network", "Anarchy"};
+        String[] categories = {"All", "⭐ Favorites", "Custom", "Mini-Games", "PvP", "RPG", "Survival", "Skyblock", "Network", "Anarchy"};
 
         grid = new FlowPane();
         grid.setHgap(12);
@@ -100,7 +137,8 @@ public class ServersView extends VBox {
             btn.getStyleClass().add(cat.equals("All") ? "launch-btn" : "filter-btn");
             btn.setOnAction(e -> {
                 filters.getChildren().forEach(node -> {
-                    if (node instanceof Button b) b.getStyleClass().setAll("filter-btn");
+                    if (node instanceof Button b && !b.getText().equals("+ Add Server"))
+                        b.getStyleClass().setAll("filter-btn");
                 });
                 btn.getStyleClass().setAll("launch-btn");
                 currentCategory = cat;
@@ -109,18 +147,49 @@ public class ServersView extends VBox {
             filters.getChildren().add(btn);
         }
 
+        Region filterSpacer = new Region();
+        HBox.setHgrow(filterSpacer, Priority.ALWAYS);
+        Button addServerBtn = new Button("+ Add Server");
+        addServerBtn.getStyleClass().add("filter-btn");
+        addServerBtn.setOnAction(e -> showAddServerDialog());
+        filters.getChildren().addAll(filterSpacer, addServerBtn);
+
         getChildren().addAll(title, subtitle, filters, grid);
+    }
+
+    private void showAddServerDialog() {
+        javafx.scene.control.TextInputDialog nameDialog = new javafx.scene.control.TextInputDialog();
+        nameDialog.setTitle("Add Server");
+        nameDialog.setHeaderText("Server name");
+        nameDialog.getDialogPane().getStylesheets().add(
+                getClass().getResource("/css/velox.css").toExternalForm());
+        String name = nameDialog.showAndWait().map(String::trim).orElse("");
+        if (name.isEmpty()) return;
+
+        javafx.scene.control.TextInputDialog ipDialog = new javafx.scene.control.TextInputDialog();
+        ipDialog.setTitle("Add Server");
+        ipDialog.setHeaderText("Server address (host or host:port)");
+        ipDialog.getDialogPane().getStylesheets().add(
+                getClass().getResource("/css/velox.css").toExternalForm());
+        String ip = ipDialog.showAndWait().map(String::trim).orElse("");
+        if (ip.isEmpty()) return;
+
+        customServers.add(new Server(name, ip, "Added by you", "?", "Custom", "#dc2626"));
+        saveCustomServers();
+        gg.velox.launcher.ui.Toast.show("\"" + name + "\" added");
+        showCategory(currentCategory);
     }
 
     private void showCategory(String category) {
         grid.getChildren().clear();
+        List<Server> all = allServers();
         List<Server> filtered;
         if (category.equals("⭐ Favorites")) {
-            filtered = SERVERS.stream().filter(s -> favorites.contains(s.ip())).toList();
+            filtered = all.stream().filter(s -> favorites.contains(s.ip())).toList();
         } else if (category.equals("All")) {
-            filtered = SERVERS;
+            filtered = all;
         } else {
-            filtered = SERVERS.stream().filter(s -> s.category().equals(category)).toList();
+            filtered = all.stream().filter(s -> s.category().equals(category)).toList();
         }
         if (filtered.isEmpty()) {
             Label empty = new Label(category.equals("⭐ Favorites")
@@ -133,6 +202,7 @@ public class ServersView extends VBox {
         for (Server server : filtered) {
             grid.getChildren().add(buildCard(server));
         }
+        Animations.staggerSlideUp(grid.getChildren());
     }
 
     private VBox buildCard(Server server) {
@@ -182,6 +252,21 @@ public class ServersView extends VBox {
 
         header.getChildren().addAll(iconPane, nameBox, headerSpacer, starBtn);
 
+        if (server.category().equals("Custom")) {
+            Button removeBtn = new Button("✕");
+            removeBtn.setStyle("-fx-background-color: transparent; -fx-text-fill: #444; -fx-cursor: hand;");
+            removeBtn.setOnMouseEntered(e -> removeBtn.setStyle(
+                    "-fx-background-color: transparent; -fx-text-fill: #dc2626; -fx-cursor: hand;"));
+            removeBtn.setOnMouseExited(e -> removeBtn.setStyle(
+                    "-fx-background-color: transparent; -fx-text-fill: #444; -fx-cursor: hand;"));
+            removeBtn.setOnAction(e -> {
+                customServers.removeIf(s -> s.ip().equals(server.ip()) && s.name().equals(server.name()));
+                saveCustomServers();
+                showCategory(currentCategory);
+            });
+            header.getChildren().add(removeBtn);
+        }
+
         // ── Description ───────────────────────────────────────────────────────
         Label desc = new Label(server.description());
         desc.getStyleClass().add("inst-ver");
@@ -198,9 +283,27 @@ public class ServersView extends VBox {
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        Label players = new Label("● " + server.players());
-        players.setStyle("-fx-text-fill: #22c55e; -fx-font-size: 11px;");
+        Label players = new Label("● pinging…");
+        players.setStyle("-fx-text-fill: #555; -fx-font-size: 11px;");
         meta.getChildren().addAll(ip, spacer, players);
+
+        // Live status via Server List Ping — replaces the old hardcoded counts.
+        Thread pingThread = new Thread(() -> {
+            gg.velox.launcher.util.ServerPinger.Status status =
+                    gg.velox.launcher.util.ServerPinger.ping(server.ip(), 3000);
+            javafx.application.Platform.runLater(() -> {
+                if (status.online()) {
+                    players.setText("● " + java.text.NumberFormat.getInstance()
+                            .format(status.players()) + " online · " + status.pingMs() + "ms");
+                    players.setStyle("-fx-text-fill: #22c55e; -fx-font-size: 11px;");
+                } else {
+                    players.setText("● offline");
+                    players.setStyle("-fx-text-fill: #6b2222; -fx-font-size: 11px;");
+                }
+            });
+        }, "ping-" + server.name());
+        pingThread.setDaemon(true);
+        pingThread.start();
 
         // ── Buttons ───────────────────────────────────────────────────────────
         Button copyBtn = new Button("Copy IP");
@@ -228,6 +331,7 @@ public class ServersView extends VBox {
         btnRow.setFillHeight(true);
 
         card.getChildren().addAll(header, desc, meta, btnRow);
+        Animations.addCardHover(card);
         return card;
     }
 
@@ -291,34 +395,54 @@ public class ServersView extends VBox {
         menu.show(playBtn, javafx.geometry.Side.BOTTOM, 0, 4);
     }
 
+    /** Instances currently launching/running from this view — blocks double launches. */
+    private final java.util.Set<String> busyInstanceIds =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     private void launchWithServer(Instance instance, Server server) {
-        javafx.scene.input.Clipboard clipboard = javafx.scene.input.Clipboard.getSystemClipboard();
-        javafx.scene.input.ClipboardContent content = new javafx.scene.input.ClipboardContent();
-        content.putString(server.ip());
-        clipboard.setContent(content);
+        if (!busyInstanceIds.add(instance.id)) {
+            gg.velox.launcher.ui.Toast.show(instance.name + " is already launching or running.");
+            return;
+        }
+        // Use the signed-in account when there is one — the previous version
+        // always launched with a fake dev token, even for logged-in users.
+        String accessToken = profile != null ? profile.minecraftAccessToken : "dev-fake-token";
+        String username    = profile != null ? profile.username : "Player";
+        String uuid        = profile != null ? profile.uuid : "00000000-0000-0000-0000-000000000000";
 
-        Alert info = new Alert(Alert.AlertType.INFORMATION,
-                "Launching " + instance.name + "...\n\n" +
-                        server.name() + "'s IP has been copied to your clipboard.\n" +
-                        "Once in-game go to Multiplayer → Direct Connect and paste it.",
-                ButtonType.OK);
-        info.setTitle("Launching");
-        info.setHeaderText("Connecting to " + server.name());
-        info.showAndWait();
+        instanceManager.touchLastPlayed(instance.id);
+        DiscordRPC.setLaunching(instance.name);
+        gg.velox.launcher.ui.Toast.show("Launching " + instance.name + " → " + server.name());
 
-        new Thread(() -> {
+        Thread launchThread = new Thread(() -> {
             try {
-                new gg.velox.launcher.game.GameLauncher().launch(
-                        instance, "dev-fake-token", "Player",
-                        "00000000-0000-0000-0000-000000000000",
-                        p -> {}, log -> {}
+                // Quick Play (1.20+) or --server (older) drops the player straight
+                // onto the server — no more copy-the-IP-and-Direct-Connect dance.
+                Process process = new gg.velox.launcher.game.GameLauncher().launch(
+                        instance, accessToken, username, uuid, server.ip(),
+                        p -> { if (consoleView != null) consoleView.appendLog("[Volex] " + p); },
+                        log -> { if (consoleView != null) consoleView.appendLog(log); },
+                        null
                 );
+                long sessionStart = System.currentTimeMillis();
+                DiscordRPC.setPlaying(instance.name, instance.mcVersion, instance.modLoader);
+                process.onExit().thenAccept(p -> {
+                    busyInstanceIds.remove(instance.id);
+                    instanceManager.addPlaytime(instance.id,
+                            System.currentTimeMillis() - sessionStart);
+                    DiscordRPC.setGameEnded();
+                    if (consoleView != null)
+                        consoleView.appendLog("[Volex] Game exited (code " + p.exitValue() + ")");
+                });
             } catch (Exception ex) {
-                javafx.application.Platform.runLater(() ->
-                        new Alert(Alert.AlertType.ERROR, "Launch failed: " + ex.getMessage(),
-                                ButtonType.OK).showAndWait());
+                busyInstanceIds.remove(instance.id);
+                DiscordRPC.setGameEnded();
+                if (consoleView != null) consoleView.appendLog("[ERROR] " + ex.getMessage());
+                gg.velox.launcher.ui.Toast.error("Launch failed — see Console");
             }
-        }, "server-launch").start();
+        }, "server-launch");
+        launchThread.setDaemon(true);
+        launchThread.start();
     }
 
     private String capitalize(String s) {

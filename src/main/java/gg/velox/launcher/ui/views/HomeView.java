@@ -19,9 +19,11 @@ import java.util.List;
 
 public class HomeView extends VBox {
 
-    private final InstanceManager instanceManager = new InstanceManager();
+    private final InstanceManager instanceManager = InstanceManager.shared();
     private Runnable onGoToInstances;
     private Runnable onGoToProfile;
+    private Runnable onInstantPlay;
+    private java.util.function.Consumer<Instance> onLaunchInstance;
     private MinecraftProfile profile;
 
     public HomeView() {
@@ -50,6 +52,24 @@ public class HomeView extends VBox {
         this.onGoToProfile = r;
     }
 
+    /** Called with the most recent instance when the hero LAUNCH button is pressed. */
+    public void setOnLaunchInstance(java.util.function.Consumer<Instance> c) {
+        this.onLaunchInstance = c;
+    }
+
+    /** First-run: one click builds an optimized instance and launches it. */
+    public void setOnInstantPlay(Runnable r) {
+        this.onInstantPlay = r;
+    }
+
+    /** Instances ordered most-recently-played first; never-played ones follow, newest-added first. */
+    private List<Instance> recentFirst() {
+        List<Instance> all = new ArrayList<>(instanceManager.getInstances());
+        java.util.Collections.reverse(all); // newest-added first as the stable-sort baseline
+        all.sort((a, b) -> Long.compare(b.lastPlayed, a.lastPlayed));
+        return all;
+    }
+
     public void setProfile(MinecraftProfile profile) {
         this.profile = profile;
         refresh();
@@ -63,12 +83,16 @@ public class HomeView extends VBox {
         hero.setAlignment(Pos.CENTER_LEFT);
         hero.setPadding(new Insets(24));
 
+        List<Instance> orderedForIcon = recentFirst();
+        if (!orderedForIcon.isEmpty())
+            hero.getChildren().add(gg.velox.launcher.ui.InstanceIcons.tile(orderedForIcon.get(0), 56));
+
         VBox info = new VBox(6);
         Label sublabel = new Label("MOST RECENT INSTANCE");
         sublabel.getStyleClass().add("hero-sublabel");
 
-        List<Instance> all = instanceManager.getInstances();
-        Instance latest = all.isEmpty() ? null : all.get(all.size() - 1);
+        List<Instance> ordered = recentFirst();
+        Instance latest = ordered.isEmpty() ? null : ordered.get(0);
 
         Label name = new Label(latest != null ? latest.name : "No instances yet");
         name.getStyleClass().add("hero-name");
@@ -78,7 +102,8 @@ public class HomeView extends VBox {
                   + (latest.modLoaderVersion != null && !latest.modLoaderVersion.isBlank()
                      ? " " + latest.modLoaderVersion : "")
                   + "  ·  " + latest.allocatedRamMb + " MB RAM"
-                : "Add an instance or install a modpack from Modrinth";
+                  + "  ·  " + lastPlayedText(latest.lastPlayed)
+                : "One click: latest Minecraft + Fabric + the full FPS mod suite, launched";
 
         Label meta = new Label(metaText);
         meta.getStyleClass().add("hero-meta");
@@ -87,10 +112,21 @@ public class HomeView extends VBox {
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        Button btn = latest != null ? new Button("▶  LAUNCH") : new Button("+ Add Instance");
+        Button btn = latest != null ? new Button("▶  LAUNCH") : new Button("⚡ INSTANT PLAY");
         btn.getStyleClass().add("launch-btn");
         Animations.addButtonPress(btn);
-        btn.setOnAction(e -> { if (onGoToInstances != null) onGoToInstances.run(); });
+        Instance heroTarget = latest;
+        btn.setOnAction(e -> {
+            if (heroTarget != null && onLaunchInstance != null) {
+                onLaunchInstance.accept(heroTarget);
+            } else if (heroTarget == null && onInstantPlay != null) {
+                btn.setDisable(true);
+                btn.setText("Setting up…");
+                onInstantPlay.run();
+            } else if (onGoToInstances != null) {
+                onGoToInstances.run();
+            }
+        });
 
         Node avatar = buildCornerAvatar();
 
@@ -146,8 +182,8 @@ public class HomeView extends VBox {
         Label header = new Label("RECENT INSTANCES");
         header.getStyleClass().add("section-label");
 
-        List<Instance> all = instanceManager.getInstances();
-        List<Instance> recent = all.size() <= 3 ? all : all.subList(all.size() - 3, all.size());
+        List<Instance> ordered = recentFirst();
+        List<Instance> recent = ordered.size() <= 3 ? ordered : ordered.subList(0, 3);
 
         if (recent.isEmpty()) {
             Label empty = new Label("No instances yet — install a modpack from Modrinth or add one manually.");
@@ -178,6 +214,10 @@ public class HomeView extends VBox {
         n.getStyleClass().add("inst-name");
         n.setWrapText(true);
 
+        HBox headerRow = new HBox(10,
+                gg.velox.launcher.ui.InstanceIcons.tile(instance, 28), n);
+        headerRow.setAlignment(Pos.CENTER_LEFT);
+
         String loaderLabel = (instance.modLoader == null || instance.modLoader.equals("vanilla"))
                 ? "Vanilla"
                 : capitalize(instance.modLoader)
@@ -190,10 +230,10 @@ public class HomeView extends VBox {
         Label ram = new Label(instance.allocatedRamMb + " MB RAM");
         ram.getStyleClass().add("inst-mods");
 
-        Label s = new Label("● Idle");
+        Label s = new Label("● " + lastPlayedText(instance.lastPlayed));
         s.getStyleClass().add("badge-idle");
 
-        card.getChildren().addAll(n, v, ram, s);
+        card.getChildren().addAll(headerRow, v, ram, s);
         Animations.addCardHover(card);
         return card;
     }
@@ -216,10 +256,22 @@ public class HomeView extends VBox {
 
         HBox stats = new HBox(10);
         List<Node> cards = new ArrayList<>();
+        String profileName = switch (SettingsView.getDefaultProfile()) {
+            case "potato"  -> "Potato";
+            case "max_fps" -> "Max FPS";
+            default        -> "Balanced";
+        };
+
+        long totalPlaytimeMins = all.stream().mapToLong(i -> i.playtimeMs).sum() / 60_000;
+        String playtimeStr = totalPlaytimeMins < 60
+                ? totalPlaytimeMins + " min"
+                : String.format("%.1f h", totalPlaytimeMins / 60.0);
+
         cards.add(statCard("INSTANCES",   String.valueOf(totalInstances), "total"));
         cards.add(statCard("MODPACKS",    String.valueOf(modpackCount),   "with mod loader"));
+        cards.add(statCard("TIME PLAYED", playtimeStr,                    "across all instances"));
         cards.add(statCard("DEFAULT RAM", defaultRamStr,                  "per new instance"));
-        cards.add(statCard("JVM FLAGS",   "Aikar's",                      "G1GC optimized"));
+        cards.add(statCard("JVM PROFILE", profileName,                    "for new instances"));
         stats.getChildren().addAll(cards);
         Animations.staggerSlideUp(cards);
         return stats;
@@ -246,5 +298,14 @@ public class HomeView extends VBox {
     private String capitalize(String s) {
         if (s == null || s.isBlank()) return s;
         return s.substring(0, 1).toUpperCase() + s.substring(1);
+    }
+
+    private static String lastPlayedText(long lastPlayed) {
+        if (lastPlayed <= 0) return "Never played";
+        long mins = (System.currentTimeMillis() - lastPlayed) / 60_000;
+        if (mins < 1)      return "Played just now";
+        if (mins < 60)     return "Played " + mins + "m ago";
+        if (mins < 1440)   return "Played " + (mins / 60) + "h ago";
+        return "Played " + (mins / 1440) + "d ago";
     }
 }

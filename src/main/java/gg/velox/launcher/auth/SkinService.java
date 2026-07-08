@@ -3,11 +3,10 @@ package gg.velox.launcher.auth;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import gg.velox.launcher.util.Http;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
@@ -22,7 +21,6 @@ import java.util.UUID;
 public class SkinService {
 
     private static final String SKINS_ENDPOINT = "https://api.minecraftservices.com/minecraft/profile/skins";
-    private final HttpClient http = HttpClient.newHttpClient();
 
     /**
      * Sets the active skin from a publicly reachable URL.
@@ -35,19 +33,21 @@ public class SkinService {
     public String applyFromUrl(String accessToken, String skinUrl, boolean slim)
             throws IOException, InterruptedException {
 
-        String variant = slim ? "slim" : "classic";
-        String body = """
-            {"variant":"%s","url":"%s"}
-            """.formatted(variant, skinUrl.trim());
+        // Users paste URLs with surrounding quotes/whitespace surprisingly often;
+        // strip them, then let Gson handle JSON escaping properly.
+        String cleaned = skinUrl.trim().replaceAll("^[\"']+|[\"']+$", "");
+        JsonObject payload = new JsonObject();
+        payload.addProperty("variant", slim ? "slim" : "classic");
+        payload.addProperty("url", cleaned);
+        String body = payload.toString();
 
-        HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(SKINS_ENDPOINT))
+        HttpRequest req = Http.request(SKINS_ENDPOINT)
                 .header("Authorization", "Bearer " + accessToken)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
 
-        HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> res = Http.client().send(req, HttpResponse.BodyHandlers.ofString());
         return extractSkinUrl(res, "applyFromUrl");
     }
 
@@ -68,14 +68,13 @@ public class SkinService {
 
         byte[] multipartBody = buildMultipartBody(boundary, variant, file.getName(), fileBytes);
 
-        HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(SKINS_ENDPOINT))
+        HttpRequest req = Http.request(SKINS_ENDPOINT)
                 .header("Authorization", "Bearer " + accessToken)
                 .header("Content-Type", "multipart/form-data; boundary=" + boundary)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(multipartBody))
                 .build();
 
-        HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> res = Http.client().send(req, HttpResponse.BodyHandlers.ofString());
         return extractSkinUrl(res, "applyFromFile");
     }
 

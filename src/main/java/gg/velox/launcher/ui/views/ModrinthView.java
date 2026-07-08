@@ -19,11 +19,17 @@ import java.util.List;
 
 public class ModrinthView extends VBox {
 
+    private static final int PAGE_SIZE = 20;
+
     private final ModrinthAPI api = new ModrinthAPI();
-    private final InstanceManager instanceManager = new InstanceManager();
+    private final InstanceManager instanceManager = InstanceManager.shared();
     private final FlowPane resultsPane = new FlowPane();
     private final TextField searchField = new TextField();
     private final Label statusLabel = new Label("Loading popular modpacks...");
+    private final ComboBox<String> loaderFilter = new ComboBox<>();
+    private final ComboBox<String> versionFilter = new ComboBox<>();
+    private final Button loadMoreBtn = new Button("Load more");
+    private int offset = 0;
     private ConsoleView consoleView;
     private Runnable onInstanceInstalled;
 
@@ -35,7 +41,7 @@ public class ModrinthView extends VBox {
         title.getStyleClass().add("hero-name");
 
         searchField.setPromptText("Search modpacks...");
-        searchField.setPrefWidth(400);
+        searchField.setPrefWidth(320);
         searchField.setOnAction(e -> doSearch());
 
         Button searchBtn = new Button("Search");
@@ -43,7 +49,16 @@ public class ModrinthView extends VBox {
         Animations.addButtonPress(searchBtn);
         searchBtn.setOnAction(e -> doSearch());
 
-        HBox searchBar = new HBox(10, searchField, searchBtn);
+        loaderFilter.getItems().addAll("Any", "Fabric", "Quilt", "Forge", "NeoForge");
+        loaderFilter.setValue("Any");
+        loaderFilter.setOnAction(e -> doSearch());
+
+        versionFilter.getItems().add("Any");
+        versionFilter.setValue("Any");
+        versionFilter.setOnAction(e -> doSearch());
+        loadVersionFilter();
+
+        HBox searchBar = new HBox(10, searchField, searchBtn, loaderFilter, versionFilter);
         searchBar.setAlignment(Pos.CENTER_LEFT);
 
         statusLabel.getStyleClass().add("hero-meta");
@@ -51,9 +66,32 @@ public class ModrinthView extends VBox {
         resultsPane.setHgap(12);
         resultsPane.setVgap(12);
 
-        getChildren().addAll(title, searchBar, statusLabel, resultsPane);
+        loadMoreBtn.getStyleClass().add("filter-btn");
+        loadMoreBtn.setVisible(false);
+        loadMoreBtn.setManaged(false);
+        Animations.addButtonPress(loadMoreBtn);
+        loadMoreBtn.setOnAction(e -> loadPage(false));
+
+        getChildren().addAll(title, searchBar, statusLabel, resultsPane, loadMoreBtn);
         Animations.staggerSlideUp(List.of(title, searchBar, statusLabel));
         doSearch();
+    }
+
+    private void loadVersionFilter() {
+        Thread versionFilterThread = new Thread(() -> {
+            try {
+                List<gg.velox.launcher.game.VersionManifest.VersionEntry> releases =
+                        new gg.velox.launcher.game.VersionManifest().fetchReleaseVersions();
+                Platform.runLater(() -> {
+                    for (int i = 0; i < Math.min(30, releases.size()); i++)
+                        versionFilter.getItems().add(releases.get(i).id);
+                });
+            } catch (Exception ignored) {
+                // Filter stays "Any" if the manifest is unreachable.
+            }
+        }, "version-filter");
+        versionFilterThread.setDaemon(true);
+        versionFilterThread.start();
     }
 
     public void setConsoleView(ConsoleView consoleView) {
@@ -64,26 +102,56 @@ public class ModrinthView extends VBox {
         this.onInstanceInstalled = callback;
     }
 
-    private void doSearch() {
-        String query = searchField.getText();
-        statusLabel.setText("Searching...");
-        resultsPane.getChildren().clear();
+    /** Bumped on every fresh search so an in-flight page can't append stale results. */
+    private int searchGeneration = 0;
 
-        new Thread(() -> {
+    private void doSearch() {
+        searchGeneration++;
+        offset = 0;
+        resultsPane.getChildren().clear();
+        loadPage(true);
+    }
+
+    private void loadPage(boolean fresh) {
+        String query = searchField.getText();
+        String loader = loaderFilter.getValue();
+        String version = versionFilter.getValue();
+        int generation = searchGeneration;
+        statusLabel.setText(fresh ? "Searching..." : "Loading more...");
+        loadMoreBtn.setDisable(true);
+
+        Thread searchThread = new Thread(() -> {
             try {
-                List<ModrinthAPI.ModrinthProject> results = api.search(query, null, null, 20, 0);
+                List<ModrinthAPI.ModrinthProject> results =
+                        api.search(query, loader, version, PAGE_SIZE, offset);
                 Platform.runLater(() -> {
-                    statusLabel.setText(results.size() + " modpacks found");
-                    resultsPane.getChildren().clear();
+                    if (generation != searchGeneration) return; // superseded by a newer search
+                    offset += results.size();
+                    statusLabel.setText(offset + " modpacks shown");
+                    List<javafx.scene.Node> added = new ArrayList<>();
                     for (ModrinthAPI.ModrinthProject p : results) {
-                        resultsPane.getChildren().add(buildCard(p));
+                        VBox card = buildCard(p);
+                        resultsPane.getChildren().add(card);
+                        added.add(card);
                     }
-                    Animations.staggerSlideUp(new ArrayList<>(resultsPane.getChildren()));
+                    Animations.staggerSlideUp(added);
+                    boolean more = results.size() == PAGE_SIZE;
+                    loadMoreBtn.setVisible(more);
+                    loadMoreBtn.setManaged(more);
+                    loadMoreBtn.setDisable(false);
+                    if (fresh && results.isEmpty())
+                        statusLabel.setText("No modpacks match those filters.");
                 });
             } catch (Exception e) {
-                Platform.runLater(() -> statusLabel.setText("Search failed: " + e.getMessage()));
+                Platform.runLater(() -> {
+                    if (generation != searchGeneration) return;
+                    statusLabel.setText("Search failed: " + e.getMessage());
+                    loadMoreBtn.setDisable(false);
+                });
             }
-        }, "modrinth-search").start();
+        }, "modrinth-search");
+        searchThread.setDaemon(true);
+        searchThread.start();
     }
 
     private VBox buildCard(ModrinthAPI.ModrinthProject project) {
@@ -144,7 +212,7 @@ public class ModrinthView extends VBox {
         installBtn.setDisable(true);
         installBtn.setText("Loading...");
 
-        new Thread(() -> {
+        Thread versionsThread = new Thread(() -> {
             try {
                 List<ModrinthAPI.ModrinthVersion> versions = api.getVersions(project.projectId);
                 Platform.runLater(() -> {
@@ -174,7 +242,9 @@ public class ModrinthView extends VBox {
                     statusLabel.setText("Failed to load versions: " + e.getMessage());
                 });
             }
-        }, "modrinth-versions").start();
+        }, "modrinth-versions");
+        versionsThread.setDaemon(true);
+        versionsThread.start();
     }
 
     private void installVersion(ModrinthAPI.ModrinthProject project,
@@ -184,7 +254,7 @@ public class ModrinthView extends VBox {
         installBtn.setText("Installing...");
         statusLabel.setText("Installing " + project.title + "...");
 
-        new Thread(() -> {
+        Thread installThread = new Thread(() -> {
             try {
                 Instance installed = ModrinthInstaller.install(
                         project, version, instanceManager, progress -> {
@@ -196,6 +266,7 @@ public class ModrinthView extends VBox {
                     installBtn.setDisable(false);
                     installBtn.setText("Installed ✓");
                     statusLabel.setText("\"" + installed.name + "\" added to Instances — go play!");
+                    gg.velox.launcher.ui.Toast.show("\"" + installed.name + "\" installed");
                     if (onInstanceInstalled != null) onInstanceInstalled.run();
                 });
             } catch (Exception e) {
@@ -203,11 +274,14 @@ public class ModrinthView extends VBox {
                     installBtn.setDisable(false);
                     installBtn.setText("Install");
                     statusLabel.setText("Install failed: " + e.getMessage());
+                    gg.velox.launcher.ui.Toast.error("Install failed — see status");
                     Animations.shake(installBtn);
                 });
                 if (consoleView != null) consoleView.appendLog("[ERROR] " + e.getMessage());
             }
-        }, "modrinth-install").start();
+        }, "modrinth-install");
+        installThread.setDaemon(true);
+        installThread.start();
     }
 
     private String formatNumber(int n) {

@@ -3,12 +3,9 @@ package gg.velox.launcher.game;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import gg.velox.launcher.util.Http;
 
 import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -16,7 +13,11 @@ public class VersionManifest {
 
     private static final String MANIFEST_URL =
             "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
-    private final HttpClient http = HttpClient.newHttpClient();
+
+    // Memoized for the session. The old code fetched (and re-parsed) the full
+    // ~1 MB manifest on every launch AND every "add instance" dialog open; now
+    // it's fetched at most once.
+    private static volatile JsonObject cachedManifest;
 
     public static class VersionEntry {
         public String id;
@@ -31,18 +32,25 @@ public class VersionManifest {
         public String toString() { return id; }
     }
 
+    private static JsonObject manifest() throws IOException, InterruptedException {
+        JsonObject m = cachedManifest;
+        if (m == null) {
+            synchronized (VersionManifest.class) {
+                if (cachedManifest == null)
+                    cachedManifest = JsonParser.parseString(Http.getString(MANIFEST_URL)).getAsJsonObject();
+                m = cachedManifest;
+            }
+        }
+        return m;
+    }
+
     public List<VersionEntry> fetchReleaseVersions() throws IOException, InterruptedException {
         List<VersionEntry> result = new ArrayList<>();
-        HttpClient client = HttpClient.newHttpClient();
-        HttpRequest request = HttpRequest.newBuilder().uri(URI.create(MANIFEST_URL)).GET().build();
-        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-        JsonObject root = JsonParser.parseString(response.body()).getAsJsonObject();
-        JsonArray versions = root.getAsJsonArray("versions");
+        JsonArray versions = manifest().getAsJsonArray("versions");
         for (int i = 0; i < versions.size(); i++) {
             JsonObject v = versions.get(i).getAsJsonObject();
-            if (v.get("type").getAsString().equals("release")) {
+            if (v.get("type").getAsString().equals("release"))
                 result.add(new VersionEntry(v.get("id").getAsString(), "release"));
-            }
         }
         return result;
     }
@@ -50,16 +58,11 @@ public class VersionManifest {
     // Static version used by GameLauncher
     public static String resolveVersionJsonUrl(String mcVersion)
             throws IOException, InterruptedException {
-        HttpClient client = HttpClient.newHttpClient();
-        HttpRequest request = HttpRequest.newBuilder().uri(URI.create(MANIFEST_URL)).GET().build();
-        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-        JsonObject root = JsonParser.parseString(response.body()).getAsJsonObject();
-        JsonArray versions = root.getAsJsonArray("versions");
+        JsonArray versions = manifest().getAsJsonArray("versions");
         for (int i = 0; i < versions.size(); i++) {
             JsonObject v = versions.get(i).getAsJsonObject();
-            if (v.get("id").getAsString().equals(mcVersion)) {
+            if (v.get("id").getAsString().equals(mcVersion))
                 return v.get("url").getAsString();
-            }
         }
         throw new RuntimeException("Version not found: " + mcVersion);
     }

@@ -1,7 +1,41 @@
 {
   "permissions": {
     "allow": [
-      "Bash(xargs wc -l)"
+      "Bash(xargs wc -l)",
+      "Bash(ls mvnw*)",
+      "Bash(which mvn *)",
+      "PowerShell(.\\\\mvnw.cmd -q compile -DskipTests 2>&1 | Select-Object -Last 30)",
+      "PowerShell(Get-ChildItem *)",
+      "PowerShell($env:JAVA_HOME = \"$env:USERPROFILE\\\\.jdks\\\\ms-21.0.11\"; .\\\\mvnw.cmd -q compile 2>&1 | Select-Object -Last 30)",
+      "Bash(git mv *)",
+      "PowerShell($env:JAVA_HOME = \"$env:USERPROFILE\\\\.jdks\\\\ms-21.0.11\"; .\\\\mvnw.cmd -q compile 2>&1 | Select-Object -Last 40)",
+      "PowerShell($env:JAVA_HOME = \"$env:USERPROFILE\\\\.jdks\\\\ms-21.0.11\"; .\\\\mvnw.cmd -q compile 2>&1 | Select-Object -Last 20)",
+      "Bash(git rm *)",
+      "Bash(rm src/main/resources/gg/velox/launcher/velox/hello-view.fxml)",
+      "Bash(rmdir src/main/resources/gg/velox/launcher/velox)",
+      "PowerShell(& \"C:\\\\Users\\\\NIXYDI~1\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\C--Users-NixyDigital-IdeaProjects-Velox\\\\e58816be-a740-4b77-a2fa-bcd77e460c2e\\\\scratchpad\\\\make-ico.ps1\")",
+      "PowerShell($env:JAVA_HOME = \"$env:USERPROFILE\\\\.jdks\\\\ms-21.0.11\"; .\\\\mvnw.cmd -q compile 2>&1 | Select-Object -Last 10; git status --short | Measure-Object -Line | Select-Object -ExpandProperty Lines)",
+      "Bash(python -)",
+      "Bash(curl -s -o /dev/null -w \"fabric: %{http_code} %{time_total}s\\\\n\" \"https://meta.fabricmc.net/v2/versions/loader\")",
+      "Bash(curl -s -o /dev/null -w \"quilt: %{http_code} %{time_total}s\\\\n\" \"https://meta.quiltmc.org/v3/versions/loader\")",
+      "Bash(curl -s -o /dev/null -w \"forge: %{http_code} %{time_total}s\\\\n\" \"https://maven.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json\")",
+      "Bash(curl -s -o /dev/null -w \"neoforge: %{http_code} %{time_total}s size=%{size_download}\\\\n\" \"https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml\")",
+      "Bash(curl -s -o /dev/null -w \"files.mcforge promos: %{http_code}\\\\n\" \"https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json\")",
+      "Bash(curl -s -o /dev/null -w \"maven metadata forge: %{http_code} size=%{size_download}\\\\n\" \"https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml\")",
+      "Bash(curl -s -o /dev/null -w \"files maven-metadata: %{http_code}\\\\n\" \"https://files.minecraftforge.net/maven/net/minecraftforge/forge/maven-metadata.xml\")",
+      "Bash(curl -s \"https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml\")",
+      "Bash(curl -s \"https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json\")",
+      "Bash(curl -s \"https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml\")",
+      "PowerShell($env:JAVA_HOME = \"$env:USERPROFILE\\\\.jdks\\\\ms-21.0.11\"; .\\\\mvnw.cmd compile -q)",
+      "Skill(run)",
+      "PowerShell($env:JAVA_HOME = \"$env:USERPROFILE\\\\.jdks\\\\ms-21.0.11\"; .\\\\mvnw.cmd javafx:run)",
+      "PowerShell(Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; $g = [System.Drawing.Graphics]::FromImage\\($bmp\\); $g.CopyFromScreen\\($b.Location, [System.Drawing.Point]::Empty, $b.Size\\); $out = \"C:\\\\Users\\\\NIXYDI~1\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\C--Users-NixyDigital-IdeaProjects-Velox\\\\e5408e23-fa5e-467e-9f49-63556f37018b\\\\scratchpad\\\\volex-screen.png\"; $bmp.Save\\($out, [System.Drawing.Imaging.ImageFormat]::Png\\); $g.Dispose\\(\\); $bmp.Dispose\\(\\); Write-Output \"saved $out\")",
+      "PowerShell(Get-Process *)",
+      "PowerShell($jstack = \"$env:USERPROFILE\\\\.jdks\\\\ms-21.0.11\\\\bin\\\\jstack.exe\"; foreach \\($p in \\(Get-Process -Name java -ErrorAction SilentlyContinue\\)\\) { $out = & $jstack $p.Id 2>$null | Select-String -Pattern \"JavaFX Application Thread\" -Context 0,25; if \\($out\\) { Write-Output \"=== PID $\\($p.Id\\) ===\"; $out | ForEach-Object { $_.Line; $_.Context.PostContext } } })",
+      "PowerShell($env:JAVA_HOME = \"$env:USERPROFILE\\\\.jdks\\\\ms-21.0.11\"; .\\\\mvnw.cmd compile -q; if \\($?\\) { Write-Output \"FINAL COMPILE: CLEAN\" })",
+      "PowerShell($env:JAVA_HOME = \"$env:USERPROFILE\\\\.jdks\\\\ms-21.0.11\"; .\\\\mvnw.cmd compile -q; if \\($?\\) { Write-Output \"COMPILE: CLEAN\" })",
+      "PowerShell($vers = Invoke-RestMethod 'https://api.modrinth.com/v2/project/sodium/version?game_versions=%5B%221.20.1%22%5D&loaders=%5B%22fabric%22%5D'; $oldest = $vers[-1]; $oldHash = $oldest.files[0].hashes.sha1; Write-Output \"oldest build: $\\($oldest.version_number\\) hash: $oldHash\"; $body = @{ hashes = @\\($oldHash\\); algorithm = 'sha1'; loaders = @\\('fabric'\\); game_versions = @\\('1.20.1'\\) } | ConvertTo-Json; $res = Invoke-RestMethod -Method Post -Uri 'https://api.modrinth.com/v2/version_files/update' -ContentType 'application/json' -Body $body; $latest = $res.$oldHash; Write-Output \"endpoint returned: $\\($latest.version_number\\) primary sha1: $\\($latest.files[0].hashes.sha1\\)\"; Write-Output \\(\"update detected: \" + \\($latest.files[0].hashes.sha1 -ne $oldHash\\)\\))",
+      "PowerShell($env:TEST_THEME = \"C:\\\\Users\\\\NIXYDI~1\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\C--Users-NixyDigital-IdeaProjects-Velox\\\\e5408e23-fa5e-467e-9f49-63556f37018b\\\\scratchpad\\\\test.theme\"; & \"$env:USERPROFILE\\\\.jdks\\\\ms-21.0.11\\\\bin\\\\jshell.exe\" --class-path target\\\\classes \"C:\\\\Users\\\\NIXYDI~1\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\C--Users-NixyDigital-IdeaProjects-Velox\\\\e5408e23-fa5e-467e-9f49-63556f37018b\\\\scratchpad\\\\theme_test.jsh\")"
     ]
   }
 }

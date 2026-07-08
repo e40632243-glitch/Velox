@@ -3,6 +3,7 @@ package gg.velox.launcher.ui.views;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import gg.velox.launcher.util.Http;
 import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
@@ -10,10 +11,6 @@ import javafx.scene.control.Label;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.layout.*;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -22,7 +19,6 @@ public class NewsView extends VBox {
 
     private static final String NEWS_URL =
             "https://raw.githubusercontent.com/YOUR_GITHUB/volex-news/main/news.json";
-    private static final HttpClient http = HttpClient.newHttpClient();
     private final VBox newsContainer = new VBox(12);
 
     public NewsView() {
@@ -47,15 +43,9 @@ public class NewsView extends VBox {
     }
 
     private void loadNews() {
-        new Thread(() -> {
+        Thread newsThread = new Thread(() -> {
             try {
-                HttpRequest req = HttpRequest.newBuilder()
-                        .uri(URI.create(NEWS_URL))
-                        .header("User-Agent", "VeloxLauncher/1.0")
-                        .GET().build();
-                HttpResponse<String> resp =
-                        http.send(req, HttpResponse.BodyHandlers.ofString());
-                JsonArray articles = JsonParser.parseString(resp.body()).getAsJsonArray();
+                JsonArray articles = JsonParser.parseString(Http.getString(NEWS_URL)).getAsJsonArray();
 
                 Platform.runLater(() -> {
                     newsContainer.getChildren().clear();
@@ -69,6 +59,7 @@ public class NewsView extends VBox {
                         newsContainer.getChildren().add(
                                 buildArticle(articles.get(i).getAsJsonObject()));
                     }
+                    gg.velox.launcher.ui.Animations.staggerSlideUp(newsContainer.getChildren());
                 });
             } catch (Exception e) {
                 Platform.runLater(() -> {
@@ -76,9 +67,12 @@ public class NewsView extends VBox {
                     newsContainer.getChildren().addAll(
                             buildFallbackNews()
                     );
+                    gg.velox.launcher.ui.Animations.staggerSlideUp(newsContainer.getChildren());
                 });
             }
-        }, "news-fetch").start();
+        }, "news-fetch");
+        newsThread.setDaemon(true);
+        newsThread.start();
     }
 
     private VBox buildArticle(JsonObject obj) {

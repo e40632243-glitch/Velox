@@ -145,12 +145,13 @@ public class Animations {
             fadeOut.setToValue(0);
             fadeOut.setOnFinished(e -> {
                 contentArea.getChildren().setAll(newView);
-                fadeIn(newView);
+                newView.setOpacity(1); // in case a previous fade left it at 0
+                slideUp(newView);
             });
             fadeOut.play();
         } else {
             contentArea.getChildren().setAll(newView);
-            fadeIn(newView);
+            slideUp(newView);
         }
     }
 }

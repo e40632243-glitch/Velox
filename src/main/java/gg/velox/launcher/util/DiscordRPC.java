@@ -13,17 +13,22 @@ public class DiscordRPC {
     private static final long CLIENT_ID = 1520784685549092944L;
     private static final AtomicBoolean connected = new AtomicBoolean(false);
     private static final AtomicBoolean running = new AtomicBoolean(false);
+    // While the game is running, launcher navigation (idle/browsing) must not
+    // clobber the "Playing ..." presence.
+    private static final AtomicBoolean playing = new AtomicBoolean(false);
     private static RandomAccessFile pipe;
     private static final long startTime = System.currentTimeMillis() / 1000L;
 
     public static void start() {
-        new Thread(() -> {
+        Thread connectThread = new Thread(() -> {
             try {
                 connect();
             } catch (Exception e) {
                 System.err.println("[Discord RPC] Startup error: " + e.getMessage());
             }
-        }, "discord-rpc-connect").start();
+        }, "discord-rpc-connect");
+        connectThread.setDaemon(true);
+        connectThread.start();
     }
 
     private static void connect() {
@@ -82,6 +87,7 @@ public class DiscordRPC {
     }
 
     public static void setIdle() {
+        if (playing.get()) return;
         updatePresence("In the launcher", "Browsing Volex");
     }
 
@@ -90,27 +96,57 @@ public class DiscordRPC {
     }
 
     public static void setPlaying(String instanceName, String mcVersion, String modLoader) {
+        playing.set(true);
         updatePresence("Playing " + instanceName,
                 mcVersion + " · " + capitalize(modLoader));
     }
 
+    /** Call when the game process exits — re-enables idle/browsing updates. */
+    public static void setGameEnded() {
+        playing.set(false);
+        setIdle();
+    }
+
     public static void setBrowsingModrinth() {
+        if (playing.get()) return;
         updatePresence("Browsing Modrinth", "Looking for modpacks");
     }
 
     public static void stop() {
         running.set(false);
         connected.set(false);
-        try {
-            if (pipe != null) pipe.close();
-        } catch (Exception ignored) {}
+        RandomAccessFile p = pipe;
         pipe = null;
+        if (p != null) {
+            // close() can block forever: the read loop is parked inside a native
+            // ReadFile on the same descriptor, and closing it from this thread
+            // deadlocks on Windows. Hand it to a daemon thread — stop() is on
+            // the FX thread during shutdown, and hanging here leaves a zombie
+            // JVM after every launcher close while Discord is running.
+            Thread closer = new Thread(() -> {
+                try { p.close(); } catch (Exception ignored) {}
+            }, "discord-rpc-close");
+            closer.setDaemon(true);
+            closer.start();
+        }
     }
+
+    /**
+     * Single-threaded so presence packets are written in call order — a fresh
+     * thread per update could deliver "In the launcher" before "Playing X",
+     * leaving Discord stuck on a stale status after a fast game crash.
+     */
+    private static final java.util.concurrent.ExecutorService PRESENCE_EXEC =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "discord-rpc-update");
+                t.setDaemon(true);
+                return t;
+            });
 
     private static void updatePresence(String details, String state) {
         if (!connected.get() || pipe == null) return;
 
-        new Thread(() -> {
+        PRESENCE_EXEC.submit(() -> {
             try {
                 JsonObject activity = new JsonObject();
                 activity.addProperty("details", details);
@@ -139,7 +175,7 @@ public class DiscordRPC {
                 System.err.println("[Discord RPC] Presence update failed: " + e.getMessage());
                 connected.set(false);
             }
-        }, "discord-rpc-update").start();
+        });
     }
 
     private static synchronized void sendPacket(int op, String json) throws Exception {

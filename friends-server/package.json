@@ -1,0 +1,10 @@
+{
+  "name": "volex-friends-server",
+  "version": "1.0.0",
+  "description": "Tiny WebSocket relay for Volex friends, presence and DMs.",
+  "main": "index.js",
+  "type": "commonjs",
+  "engines": { "node": ">=18" },
+  "scripts": { "start": "node index.js" },
+  "dependencies": { "ws": "^8.18.0" }
+}

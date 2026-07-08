@@ -3,13 +3,10 @@ package gg.velox.launcher.modrinth;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import gg.velox.launcher.util.Http;
 
 import java.io.IOException;
-import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -17,7 +14,6 @@ import java.util.List;
 public class ModrinthAPI {
 
     private static final String BASE = "https://api.modrinth.com/v2";
-    private static final HttpClient http = HttpClient.newHttpClient();
 
     public static class ModrinthProject {
         public String projectId;
@@ -55,10 +51,17 @@ public class ModrinthAPI {
     public List<ModrinthProject> search(String query, String loader, String gameVersion,
                                         int limit, int offset)
             throws IOException, InterruptedException {
+        return searchProjects(query, "modpack", loader, gameVersion, limit, offset);
+    }
+
+    public List<ModrinthProject> searchProjects(String query, String projectType,
+                                                String loader, String gameVersion,
+                                                int limit, int offset)
+            throws IOException, InterruptedException {
 
         // Build facets cleanly — one array, multiple groups
         List<String> facetGroups = new ArrayList<>();
-        facetGroups.add("[\"project_type:modpack\"]");
+        facetGroups.add("[\"project_type:" + projectType + "\"]");
 
         if (loader != null && !loader.isBlank() && !loader.equals("Any"))
             facetGroups.add("[\"categories:" + loader.toLowerCase() + "\"]");
@@ -90,7 +93,21 @@ public class ModrinthAPI {
 
     public List<ModrinthVersion> getVersions(String projectId)
             throws IOException, InterruptedException {
-        JsonArray arr = getJsonArray(BASE + "/project/" + projectId + "/version");
+        return getVersions(projectId, null, null);
+    }
+
+    /** Versions filtered server-side by loader and/or game version (either may be null). */
+    public List<ModrinthVersion> getVersions(String projectId, String loader, String gameVersion)
+            throws IOException, InterruptedException {
+        StringBuilder url = new StringBuilder(BASE + "/project/" + projectId + "/version");
+        List<String> params = new ArrayList<>();
+        if (loader != null && !loader.isBlank())
+            params.add("loaders=" + URLEncoder.encode("[\"" + loader + "\"]", StandardCharsets.UTF_8));
+        if (gameVersion != null && !gameVersion.isBlank())
+            params.add("game_versions=" + URLEncoder.encode("[\"" + gameVersion + "\"]", StandardCharsets.UTF_8));
+        if (!params.isEmpty()) url.append("?").append(String.join("&", params));
+
+        JsonArray arr = getJsonArray(url.toString());
         List<ModrinthVersion> versions = new ArrayList<>();
         for (int i = 0; i < arr.size(); i++) {
             versions.add(parseVersion(arr.get(i).getAsJsonObject()));
@@ -101,6 +118,39 @@ public class ModrinthAPI {
     public ModrinthProject getProject(String idOrSlug)
             throws IOException, InterruptedException {
         return parseProject(getJson(BASE + "/project/" + idOrSlug));
+    }
+
+    /**
+     * Bulk update check: for each installed file's SHA-1, Modrinth returns the
+     * <b>latest</b> version of that project matching the loader + game version
+     * (one POST for the whole mods folder). A jar has an update available when
+     * the returned version's primary file hash differs from the input hash.
+     */
+    public java.util.Map<String, ModrinthVersion> latestForHashes(
+            java.util.Collection<String> sha1s, String loader, String gameVersion)
+            throws IOException, InterruptedException {
+        JsonObject body = new JsonObject();
+        JsonArray hashes = new JsonArray();
+        sha1s.forEach(hashes::add);
+        body.add("hashes", hashes);
+        body.addProperty("algorithm", "sha1");
+        if (loader != null && !loader.isBlank()) {
+            JsonArray loaders = new JsonArray();
+            loaders.add(loader);
+            body.add("loaders", loaders);
+        }
+        if (gameVersion != null && !gameVersion.isBlank()) {
+            JsonArray gv = new JsonArray();
+            gv.add(gameVersion);
+            body.add("game_versions", gv);
+        }
+
+        String res = Http.postJson(BASE + "/version_files/update", body.toString());
+        JsonObject root = JsonParser.parseString(res).getAsJsonObject();
+        java.util.Map<String, ModrinthVersion> out = new java.util.HashMap<>();
+        for (String hash : root.keySet())
+            out.put(hash, parseVersion(root.getAsJsonObject(hash)));
+        return out;
     }
 
     private ModrinthProject parseProject(JsonObject obj) {
@@ -149,20 +199,10 @@ public class ModrinthAPI {
     }
 
     private JsonObject getJson(String url) throws IOException, InterruptedException {
-        HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .header("User-Agent", "VeloxLauncher/1.0")
-                .GET().build();
-        String body = http.send(req, HttpResponse.BodyHandlers.ofString()).body();
-        return JsonParser.parseString(body).getAsJsonObject();
+        return JsonParser.parseString(Http.getString(url)).getAsJsonObject();
     }
 
     private JsonArray getJsonArray(String url) throws IOException, InterruptedException {
-        HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .header("User-Agent", "VeloxLauncher/1.0")
-                .GET().build();
-        String body = http.send(req, HttpResponse.BodyHandlers.ofString()).body();
-        return JsonParser.parseString(body).getAsJsonArray();
+        return JsonParser.parseString(Http.getString(url)).getAsJsonArray();
     }
 }

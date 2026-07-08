@@ -4,38 +4,38 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import java.io.InputStream;
+import gg.velox.launcher.util.Downloader;
+import gg.velox.launcher.util.Http;
+import gg.velox.launcher.util.JvmArgs;
+
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.file.*;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
-import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 
 public class GameLauncher {
 
     private static final Path BASE_DIR = Paths.get(System.getProperty("user.home"), ".velox");
 
-    // Shared HTTP client with HTTP/2 and connection pooling
-    private static final HttpClient http = HttpClient.newBuilder()
-            .version(HttpClient.Version.HTTP_2)
-            .connectTimeout(java.time.Duration.ofSeconds(10))
-            .executor(Executors.newFixedThreadPool(64))
-            .followRedirects(HttpClient.Redirect.ALWAYS)
-            .build();
+    public Process launch(Instance instance, String accessToken, String username, String uuid,
+                          Consumer<String> onProgress, Consumer<String> onLog) throws Exception {
+        return launch(instance, accessToken, username, uuid, null, onProgress, onLog, null);
+    }
 
-    public void launch(Instance instance, String accessToken, String username, String uuid,
-                       Consumer<String> onProgress, Consumer<String> onLog) throws Exception {
+    /**
+     * @param serverAddress optional {@code host[:port]} — joins that server right after
+     *                      boot (Quick Play on 1.20+, {@code --server/--port} before that)
+     * @param onFraction    optional 0..1 download progress for a real progress bar
+     */
+    public Process launch(Instance instance, String accessToken, String username, String uuid,
+                          String serverAddress,
+                          Consumer<String> onProgress, Consumer<String> onLog,
+                          Consumer<Double> onFraction) throws Exception {
 
         // Step 1: fetch version JSON (cache to disk)
         onProgress.accept("Fetching version info...");
@@ -43,157 +43,152 @@ public class GameLauncher {
         Files.createDirectories(versionDir);
         Path versionJsonPath = versionDir.resolve(instance.mcVersion + ".json");
 
-        String versionJsonStr;
+        String versionJsonStr = null;
         if (Files.exists(versionJsonPath)) {
             versionJsonStr = Files.readString(versionJsonPath);
-        } else {
-            versionJsonStr = fetch(VersionManifest.resolveVersionJsonUrl(instance.mcVersion));
-            Files.writeString(versionJsonPath, versionJsonStr);
+            // A crash during a past write can leave a truncated file — treat
+            // unparseable cache as absent instead of failing every launch.
+            if (!isParseableObject(versionJsonStr)) versionJsonStr = null;
+        }
+        if (versionJsonStr == null) {
+            versionJsonStr = Http.getString(VersionManifest.resolveVersionJsonUrl(instance.mcVersion));
+            atomicWrite(versionJsonPath, versionJsonStr);
         }
         JsonObject versionJson = JsonParser.parseString(versionJsonStr).getAsJsonObject();
 
-        // Step 2 + 3: download client JAR and all libraries in parallel
-        onProgress.accept("Downloading game files...");
-        List<Path> classpath = new ArrayList<>();
+        // Step 2: collect every download (client jar, libraries, natives, assets)
+        // into a single batch so they all fetch in parallel, verified and atomic.
+        Path libDir     = BASE_DIR.resolve("libraries");
+        Path assetsDir  = BASE_DIR.resolve("assets");
+        List<Path> classpath  = new ArrayList<>();
         List<Path> nativeJars = new ArrayList<>();
-        Path libDir = BASE_DIR.resolve("libraries");
+        List<Downloader.Task> tasks = new ArrayList<>();
 
         JsonObject clientDl = versionJson.getAsJsonObject("downloads").getAsJsonObject("client");
         Path clientJar = versionDir.resolve(instance.mcVersion + ".jar");
+        tasks.add(dl(clientDl, clientJar));
 
-        // Collect all downloads into one parallel batch
-        record DownloadTask(String url, Path dest, boolean isNative) {}
-        List<DownloadTask> downloadTasks = new ArrayList<>();
-        downloadTasks.add(new DownloadTask(clientDl.get("url").getAsString(), clientJar, false));
-
-        JsonArray libraries = versionJson.getAsJsonArray("libraries");
-        for (JsonElement el : libraries) {
+        for (JsonElement el : versionJson.getAsJsonArray("libraries")) {
             JsonObject lib = el.getAsJsonObject();
             if (!isLibraryAllowed(lib) || !lib.has("downloads")) continue;
             JsonObject downloads = lib.getAsJsonObject("downloads");
 
             if (downloads.has("artifact")) {
                 JsonObject artifact = downloads.getAsJsonObject("artifact");
-                String path = artifact.get("path").getAsString();
-                Path libPath = libDir.resolve(path.replace("/", java.io.File.separator));
-                downloadTasks.add(new DownloadTask(artifact.get("url").getAsString(), libPath, false));
-                synchronized (classpath) { classpath.add(libPath); }
+                Path libPath = libDir.resolve(
+                        artifact.get("path").getAsString().replace("/", java.io.File.separator));
+                tasks.add(dl(artifact, libPath));
+                classpath.add(libPath);
             }
-
             if (downloads.has("classifiers")) {
                 JsonObject classifiers = downloads.getAsJsonObject("classifiers");
                 if (classifiers.has("natives-windows")) {
                     JsonObject na = classifiers.getAsJsonObject("natives-windows");
                     Path nativePath = libDir.resolve(
                             na.get("path").getAsString().replace("/", java.io.File.separator));
-                    downloadTasks.add(new DownloadTask(na.get("url").getAsString(), nativePath, true));
-                    synchronized (nativeJars) { nativeJars.add(nativePath); }
+                    tasks.add(dl(na, nativePath));
+                    nativeJars.add(nativePath);
                 }
             }
         }
 
-        // Run all JAR + library downloads in parallel
-        ExecutorService pool = Executors.newFixedThreadPool(64);
-        AtomicInteger dlDone = new AtomicInteger(0);
-        int dlTotal = downloadTasks.size();
-        List<Future<?>> dlFutures = new ArrayList<>();
-
-        for (DownloadTask task : downloadTasks) {
-            dlFutures.add(pool.submit(() -> {
-                try {
-                    downloadIfMissing(task.url(), task.dest());
-                    int n = dlDone.incrementAndGet();
-                    if (n % 10 == 0 || n == dlTotal)
-                        onProgress.accept("Files: " + n + "/" + dlTotal);
-                } catch (Exception e) {
-                    onLog.accept("[WARN] Download failed: " + task.dest().getFileName() + " — " + e.getMessage());
-                }
-                return null;
-            }));
-        }
-
-        // Step 4: assets — kick off in parallel while JAR/libs are still downloading
-        onProgress.accept("Downloading assets...");
+        // Assets — read/cache the index, then queue every object.
         JsonObject assetIndex = versionJson.getAsJsonObject("assetIndex");
-        String assetIndexId  = assetIndex.get("id").getAsString();
-        Path assetsDir = BASE_DIR.resolve("assets");
-        Path indexDir  = assetsDir.resolve("indexes");
-        Files.createDirectories(indexDir);
-        Path indexFile = indexDir.resolve(assetIndexId + ".json");
-        if (!Files.exists(indexFile))
-            Files.writeString(indexFile, fetch(assetIndex.get("url").getAsString()));
-
-        JsonObject objects = JsonParser.parseString(Files.readString(indexFile))
+        String assetIndexId   = assetIndex.get("id").getAsString();
+        Path indexFile = assetsDir.resolve("indexes").resolve(assetIndexId + ".json");
+        String indexJson = null;
+        if (Files.exists(indexFile)) {
+            indexJson = Files.readString(indexFile);
+            if (!isParseableObject(indexJson)) indexJson = null; // truncated cache
+        }
+        if (indexJson == null) {
+            Files.createDirectories(indexFile.getParent());
+            indexJson = Http.getString(assetIndex.get("url").getAsString());
+            atomicWrite(indexFile, indexJson);
+        }
+        JsonObject objects = JsonParser.parseString(indexJson)
                 .getAsJsonObject().getAsJsonObject("objects");
         Path objectsDir = assetsDir.resolve("objects");
-        AtomicInteger assetDone = new AtomicInteger(0);
-        int assetTotal = objects.size();
-        List<Future<?>> assetFutures = new ArrayList<>();
-
         for (String key : objects.keySet()) {
-            JsonObject obj  = objects.getAsJsonObject(key);
-            String hash     = obj.get("hash").getAsString();
-            String prefix   = hash.substring(0, 2);
-            Path assetPath  = objectsDir.resolve(prefix).resolve(hash);
-
-            assetFutures.add(pool.submit(() -> {
-                try {
-                    downloadIfMissing(
-                            "https://resources.download.minecraft.net/" + prefix + "/" + hash,
-                            assetPath);
-                    int n = assetDone.incrementAndGet();
-                    if (n % 100 == 0 || n == assetTotal)
-                        onProgress.accept("Assets: " + n + "/" + assetTotal);
-                } catch (Exception e) {
-                    onLog.accept("[WARN] Asset failed: " + hash);
-                }
-                return null;
-            }));
+            JsonObject obj = objects.getAsJsonObject(key);
+            String hash    = obj.get("hash").getAsString();
+            long size      = obj.has("size") ? obj.get("size").getAsLong() : -1;
+            Path assetPath = objectsDir.resolve(hash.substring(0, 2)).resolve(hash);
+            // Size-only cache check for assets (fast); the filename IS the sha1,
+            // so a fresh download is still verified against `hash`.
+            tasks.add(new Downloader.Task(
+                    "https://resources.download.minecraft.net/" + hash.substring(0, 2) + "/" + hash,
+                    assetPath, hash, size));
         }
 
-        // Wait for everything
-        for (Future<?> f : dlFutures)    { try { f.get(); } catch (Exception ignored) {} }
-        for (Future<?> f : assetFutures) { try { f.get(); } catch (Exception ignored) {} }
-        pool.shutdown();
+        // Step 3: download everything, bounded + verified. Fails loudly if any
+        // required file cannot be fetched, rather than launching a broken game.
+        onProgress.accept("Downloading game files...");
+        Downloader.fetchAll(tasks, (done, total) -> {
+            if (onFraction != null) onFraction.accept(done / (double) total);
+            if (done % 25 == 0 || done == total)
+                onProgress.accept("Downloading: " + done + "/" + total);
+        });
 
         classpath.add(0, clientJar); // client jar first on classpath
 
-        // Step 5: extract natives
+        // Step 4: extract natives
         onProgress.accept("Extracting natives...");
         Path nativesDir = versionDir.resolve("natives");
         Files.createDirectories(nativesDir);
         extractNatives(nativeJars, nativesDir, onLog);
 
+        // Step 5: resolve Java first — the Forge installer needs a JVM to run.
+        int javaOverride = gg.velox.launcher.ui.views.SettingsView.getJavaOverride();
+        int javaVersion  = javaOverride > 0 ? javaOverride
+                : versionJson.has("javaVersion")
+                    ? versionJson.getAsJsonObject("javaVersion").get("majorVersion").getAsInt()
+                    : 21;
+        String javaExe = JavaManager.resolveJava(javaVersion, onProgress);
+
         // Step 6: mod loader
+        ForgeInstaller.LoaderProfile forgeProfile = null;
         if (instance.modLoader != null && !instance.modLoader.equals("vanilla")) {
             onProgress.accept("Installing " + instance.modLoader + "...");
-            installFabricOrQuilt(instance, versionDir, classpath, onLog);
+            if (instance.modLoader.equals("forge") || instance.modLoader.equals("neoforge")) {
+                forgeProfile = ForgeInstaller.ensureInstalled(
+                        instance, BASE_DIR, javaExe, onProgress, onLog);
+                // Loader libraries go before vanilla ones so their (patched/newer)
+                // classes win; the client jar stays first.
+                classpath.addAll(1, forgeProfile.libraries());
+            } else {
+                installFabricOrQuilt(instance, versionDir, classpath, onLog);
+            }
         }
 
-        // Step 7: resolve java
-        int javaOverride = gg.velox.launcher.ui.views.SettingsView.getJavaOverride();
-        int javaVersion  = javaOverride > 0 ? javaOverride :
-                versionJson.has("javaVersion")
-                ? versionJson.getAsJsonObject("javaVersion").get("majorVersion").getAsInt()
-                : 21;
-
-        // Step 8: launch
+        // Step 7: launch
         onProgress.accept("Launching...");
         Path instanceDir = Paths.get(instance.installPath);
         Files.createDirectories(instanceDir);
+        seedPerformanceOptions(instanceDir, onLog);
 
-        String mainClass = resolveMainClass(versionJson, instance, versionDir);
+        String mainClass = forgeProfile != null
+                ? forgeProfile.mainClass()
+                : resolveMainClass(versionJson, instance, versionDir);
         String cp = String.join(java.io.File.pathSeparator,
-                classpath.stream().map(Path::toString).toList());
+                classpath.stream().map(Path::toString).distinct().toList());
 
         List<String> cmd = new ArrayList<>();
-        cmd.add(JavaManager.resolveJava(javaVersion, onProgress));
-        cmd.addAll(buildJvmArgs(instance, nativesDir.toString(), javaVersion));
+        cmd.add(javaExe);
+        cmd.addAll(JvmArgs.build(instance, nativesDir.toString(), javaVersion));
+        if (forgeProfile != null)
+            cmd.addAll(forgeProfile.jvmArgs()); // module-path args modern Forge requires
         cmd.add("-cp");
         cmd.add(cp);
         cmd.add(mainClass);
         cmd.addAll(buildGameArgs(versionJson, instance, accessToken, username, uuid,
                 instanceDir, assetsDir, assetIndexId));
+        if (forgeProfile != null)
+            for (String arg : forgeProfile.gameArgs())
+                cmd.add(resolveArg(arg, instance, accessToken, username, uuid,
+                        instanceDir, assetsDir, assetIndexId));
+        if (serverAddress != null && !serverAddress.isBlank())
+            cmd.addAll(serverJoinArgs(instance.mcVersion, serverAddress.trim()));
 
         onLog.accept("[Volex] Java " + javaVersion + ": " + cmd.get(0));
         onLog.accept("[Volex] Main: " + mainClass);
@@ -204,7 +199,9 @@ public class GameLauncher {
         pb.redirectErrorStream(true);
         Process process = pb.start();
 
-        // High-priority log reader thread
+        boostProcessPriority(process, instance.jvmProfile, onLog);
+
+        // Log reader — low priority so it never steals CPU from the game.
         Thread logThread = new Thread(() -> {
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(process.getInputStream()), 8192)) {
@@ -219,71 +216,64 @@ public class GameLauncher {
             }
         }, "mc-log");
         logThread.setDaemon(true);
-        logThread.setPriority(Thread.MIN_PRIORITY); // don't let log reading steal CPU from the game
+        logThread.setPriority(Thread.MIN_PRIORITY);
         logThread.start();
+
+        return process;
     }
 
-    private List<String> buildJvmArgs(Instance instance, String nativesDir, int javaVersion) {
-        int ram = instance.allocatedRamMb;
-        List<String> args = new ArrayList<>();
-
-        // Memory
-        args.add("-Xms" + ram + "M");
-        args.add("-Xmx" + ram + "M");
-
-        // G1GC — Aikar's flags (the gold standard for Minecraft)
-        args.add("-XX:+UseG1GC");
-        args.add("-XX:+ParallelRefProcEnabled");
-        args.add("-XX:MaxGCPauseMillis=200");
-        args.add("-XX:+UnlockExperimentalVMOptions");
-        args.add("-XX:+DisableExplicitGC");
-        args.add("-XX:+AlwaysPreTouch");
-        args.add("-XX:G1NewSizePercent=30");
-        args.add("-XX:G1MaxNewSizePercent=40");
-        args.add("-XX:G1HeapRegionSize=8M");
-        args.add("-XX:G1ReservePercent=20");
-        args.add("-XX:G1HeapWastePercent=5");
-        args.add("-XX:G1MixedGCCountTarget=4");
-        args.add("-XX:InitiatingHeapOccupancyPercent=15");
-        args.add("-XX:G1MixedGCLiveThresholdPercent=90");
-        args.add("-XX:G1RSetUpdatingPauseTimePercent=5");
-        args.add("-XX:SurvivorRatio=32");
-        args.add("-XX:+PerfDisableSharedMem");
-        args.add("-XX:MaxTenuringThreshold=1");
-
-        // Java 21+ extras — ZGC alternative and virtual thread hints
-        if (javaVersion >= 21) {
-            args.add("-XX:+UseStringDeduplication");      // deduplicate identical strings in heap
-            args.add("-XX:+UseCompressedClassPointers");  // compress class pointers
+    /**
+     * First launch only: write a performance-leaning {@code options.txt} so a fresh
+     * instance starts fast out of the box (VSync off, uncapped FPS, fast graphics,
+     * fewer particles). Never touches an existing file — user settings are sacred.
+     * Keys unknown to a given MC version are ignored harmlessly.
+     */
+    private static void seedPerformanceOptions(Path instanceDir, Consumer<String> onLog) {
+        try {
+            Path options = instanceDir.resolve("options.txt");
+            if (Files.exists(options)) return;
+            Files.writeString(options, String.join("\n",
+                    "enableVsync:false",
+                    "maxFps:260",
+                    "graphicsMode:0",
+                    "fancyGraphics:false",
+                    "renderDistance:10",
+                    "simulationDistance:8",
+                    "particles:1",
+                    "entityShadows:false",
+                    "biomeBlendRadius:2",
+                    "cloudStatus:fast",
+                    "clouds:fast",
+                    "mipmapLevels:2") + "\n");
+            onLog.accept("[Volex] Applied performance defaults (options.txt)");
+        } catch (IOException ignored) {
+            // Cosmetic optimization — never block a launch over it.
         }
+    }
 
-        // JIT compiler tuning
-        args.add("-XX:+TieredCompilation");               // use C1+C2 JIT pipeline
-        // more room for JIT-compiled code
+    /**
+     * Bump the game's OS scheduling priority so background apps can't steal frames.
+     * {@code max_fps} gets High; everything else AboveNormal (safer default).
+     */
+    private static void boostProcessPriority(Process process, String jvmProfile,
+                                             Consumer<String> onLog) {
+        if (!System.getProperty("os.name", "").toLowerCase().contains("win")) return;
+        String priority = "max_fps".equals(jvmProfile) ? "High" : "AboveNormal";
+        try {
+            new ProcessBuilder("powershell", "-NoProfile", "-Command",
+                    "(Get-Process -Id " + process.pid() + ").PriorityClass='" + priority + "'")
+                    .start();
+            onLog.accept("[Volex] Game process priority set to " + priority);
+        } catch (IOException ignored) {
+            // Best-effort; the game runs fine at Normal priority.
+        }
+    }
 
-
-
-        // Network + IO
-        args.add("-Djava.net.preferIPv4Stack=true");      // skip IPv6 resolution delay
-
-        // Rendering hints
-        args.add("-Dsun.java2d.opengl=false");            // JavaFX uses OpenGL; MC uses LWJGL directly
-        args.add("-Dsun.java2d.noddraw=true");            // disable DirectDraw fallback
-        args.add("-Dsun.java2d.d3d=false");               // disable Java2D D3D pipeline (MC doesn't use it)
-
-        // LWJGL / OpenGL
-        args.add("-Dorg.lwjgl.opengl.Display.allowSoftwareOpenGL=false");
-        // skip LWJGL safety checks (perf gain)
-        args.add("-Dorg.lwjgl.util.DebugLoader=false");
-
-        // Minecraft-specific
-        args.add("-Dfml.ignorePatchDiscrepancies=true");
-        args.add("-Dfml.ignoreInvalidMinecraftCertificates=true");
-        args.add("-Djava.library.path=" + nativesDir);
-        args.add("-Dminecraft.launcher.brand=volex");
-        args.add("-Dminecraft.launcher.version=1.0.0");
-
-        return args;
+    /** Build a verified download task from a Mojang {@code downloads} entry. */
+    private static Downloader.Task dl(JsonObject node, Path dest) {
+        String sha1 = node.has("sha1") ? node.get("sha1").getAsString() : null;
+        long size   = node.has("size") ? node.get("size").getAsLong() : -1;
+        return new Downloader.Task(node.get("url").getAsString(), dest, sha1, size);
     }
 
     private void extractNatives(List<Path> nativeJars, Path nativesDir, Consumer<String> onLog) {
@@ -322,18 +312,43 @@ public class GameLauncher {
 
         String profileUrl = metaBase + "/versions/loader/"
                 + instance.mcVersion + "/" + instance.modLoaderVersion + "/profile/json";
-        String profileJson = fetch(profileUrl);
+
+        // Offline-friendly: the profile was cached on the first launch — only
+        // hit the meta server when the cache is missing or is for a different
+        // loader version. Previously every launch required the network.
+        Path cacheFile = versionDir.resolve("fabric-loader.json");
+        String cachedJson = null;
+        if (Files.exists(cacheFile)) {
+            String raw = Files.readString(cacheFile);
+            if (isParseableObject(raw)) cachedJson = raw;
+        }
+        boolean cacheMatches = false;
+        if (cachedJson != null && instance.modLoaderVersion != null) {
+            JsonObject cached = JsonParser.parseString(cachedJson).getAsJsonObject();
+            String id = cached.has("id") ? cached.get("id").getAsString() : "";
+            cacheMatches = id.contains(instance.modLoaderVersion);
+        }
+
+        String profileJson;
+        if (cacheMatches) {
+            profileJson = cachedJson;
+        } else {
+            try {
+                profileJson = Http.getString(profileUrl);
+            } catch (IOException network) {
+                if (cachedJson == null) throw network;
+                onLog.accept("[Volex] " + instance.modLoader
+                        + " meta unreachable — using cached loader profile");
+                profileJson = cachedJson;
+            }
+        }
         JsonObject profile = JsonParser.parseString(profileJson).getAsJsonObject();
 
         Path libDir = BASE_DIR.resolve("libraries");
+        List<Downloader.Task> tasks = new ArrayList<>();
+        List<Path> loaderPaths = new ArrayList<>();
 
-        // Download Fabric/Quilt libs in parallel too
-        JsonArray libs = profile.getAsJsonArray("libraries");
-        ExecutorService pool = Executors.newFixedThreadPool(16);
-        List<Future<?>> futures = new ArrayList<>();
-        List<Path> loaderPaths = new CopyOnWriteArrayList<>();
-
-        for (JsonElement el : libs) {
+        for (JsonElement el : profile.getAsJsonArray("libraries")) {
             JsonObject lib = el.getAsJsonObject();
             if (!lib.has("url") || !lib.has("name")) continue;
             String name    = lib.get("name").getAsString();
@@ -341,22 +356,37 @@ public class GameLauncher {
             String path    = mavenNameToPath(name);
             String url     = baseUrl.endsWith("/") ? baseUrl + path : baseUrl + "/" + path;
             Path libPath   = libDir.resolve(path.replace("/", java.io.File.separator));
+            String sha1    = lib.has("sha1") ? lib.get("sha1").getAsString() : null;
             loaderPaths.add(libPath);
-
-            futures.add(pool.submit(() -> {
-                try { downloadIfMissing(url, libPath); } catch (Exception e) {
-                    onLog.accept("[WARN] Loader lib failed: " + name);
-                }
-                return null;
-            }));
+            tasks.add(new Downloader.Task(url, libPath, sha1, -1));
         }
 
-        for (Future<?> f : futures) { try { f.get(); } catch (Exception ignored) {} }
-        pool.shutdown();
+        Downloader.fetchAll(tasks, null);
         classpath.addAll(loaderPaths);
 
-        Files.writeString(versionDir.resolve("fabric-loader.json"), profileJson);
+        atomicWrite(cacheFile, profileJson);
         onLog.accept("[Volex] " + instance.modLoader + " " + instance.modLoaderVersion + " ready");
+    }
+
+    /** Write-then-rename so a crash mid-write can't leave a truncated cache file. */
+    private static void atomicWrite(Path target, String content) throws IOException {
+        Files.createDirectories(target.getParent());
+        Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
+        Files.writeString(tmp, content);
+        try {
+            Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException e) {
+            Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private static boolean isParseableObject(String json) {
+        try {
+            return JsonParser.parseString(json).isJsonObject();
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private String resolveMainClass(JsonObject versionJson, Instance instance,
@@ -412,11 +442,11 @@ public class GameLauncher {
     private boolean isLibraryAllowed(JsonObject lib) {
         if (!lib.has("rules")) return true;
         for (JsonElement ruleEl : lib.getAsJsonArray("rules")) {
-            JsonObject rule   = ruleEl.getAsJsonObject();
-            String action     = rule.get("action").getAsString();
+            JsonObject rule = ruleEl.getAsJsonObject();
+            String action   = rule.get("action").getAsString();
             if (rule.has("os")) {
-                String os       = rule.getAsJsonObject("os").get("name").getAsString();
-                boolean isWin   = os.equals("windows");
+                String os     = rule.getAsJsonObject("os").get("name").getAsString();
+                boolean isWin = os.equals("windows");
                 if (action.equals("allow")    && !isWin) return false;
                 if (action.equals("disallow") &&  isWin) return false;
             }
@@ -424,33 +454,41 @@ public class GameLauncher {
         return true;
     }
 
-    private String mavenNameToPath(String name) {
-        String[] parts   = name.split(":");
-        String group     = parts[0].replace(".", "/");
-        String artifact  = parts[1];
-        String version   = parts[2];
-        return group + "/" + artifact + "/" + version + "/" + artifact + "-" + version + ".jar";
+    /**
+     * Args that make the game join a server straight from boot. 1.20 introduced
+     * Quick Play and removed the old {@code --server}/{@code --port} flags.
+     */
+    private static List<String> serverJoinArgs(String mcVersion, String address) {
+        if (isAtLeast(mcVersion, 1, 20)) {
+            return List.of("--quickPlayMultiplayer", address);
+        }
+        String host = address;
+        String port = "25565";
+        int colon = address.lastIndexOf(':');
+        if (colon > 0) {
+            host = address.substring(0, colon);
+            port = address.substring(colon + 1);
+        }
+        return List.of("--server", host, "--port", port);
     }
 
-    private void downloadIfMissing(String url, Path target)
-            throws IOException, InterruptedException {
-        if (Files.exists(target)) return;
-        Files.createDirectories(target.getParent());
-        HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .header("User-Agent", "VeloxLauncher/1.0")
-                .GET().build();
-        HttpResponse<InputStream> res = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
-        try (var in = res.body()) {
-            Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
+    /** Lenient release-version compare; snapshots/odd ids are treated as modern. */
+    private static boolean isAtLeast(String version, int major, int minor) {
+        try {
+            String[] parts = version.split("\\.");
+            int maj = Integer.parseInt(parts[0]);
+            int min = parts.length > 1 ? Integer.parseInt(parts[1]) : 0;
+            return maj > major || (maj == major && min >= minor);
+        } catch (NumberFormatException e) {
+            return true;
         }
     }
 
-    private String fetch(String url) throws IOException, InterruptedException {
-        HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .header("User-Agent", "VeloxLauncher/1.0")
-                .GET().build();
-        return http.send(req, HttpResponse.BodyHandlers.ofString()).body();
+    private String mavenNameToPath(String name) {
+        String[] parts  = name.split(":");
+        String group    = parts[0].replace(".", "/");
+        String artifact = parts[1];
+        String version  = parts[2];
+        return group + "/" + artifact + "/" + version + "/" + artifact + "-" + version + ".jar";
     }
 }

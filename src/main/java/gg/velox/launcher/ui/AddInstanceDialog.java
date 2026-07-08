@@ -14,6 +14,7 @@ import javafx.stage.Modality;
 import javafx.stage.Stage;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 
@@ -29,6 +30,7 @@ public class AddInstanceDialog {
         grid.setHgap(10);
         grid.setVgap(12);
         grid.setPadding(new Insets(20));
+        grid.getStyleClass().add("dialog-root");
 
         TextField nameField = new TextField();
         nameField.setPromptText("My Modpack");
@@ -38,7 +40,7 @@ public class AddInstanceDialog {
         versionBox.setDisable(true);
 
         ComboBox<String> loaderBox = new ComboBox<>();
-        loaderBox.getItems().addAll("Vanilla", "Fabric", "Forge", "Quilt");
+        loaderBox.getItems().addAll("Vanilla", "Fabric", "Forge", "NeoForge", "Quilt");
         loaderBox.setValue("Vanilla");
 
         ComboBox<String> loaderVersionBox = new ComboBox<>();
@@ -46,21 +48,30 @@ public class AddInstanceDialog {
         loaderVersionBox.setDisable(true);
 
         Label status = new Label("");
+        status.getStyleClass().add("form-label");
 
-        grid.addRow(0, new Label("Name:"), nameField);
-        grid.addRow(1, new Label("Minecraft Version:"), versionBox);
-        grid.addRow(2, new Label("Mod Loader:"), loaderBox);
-        grid.addRow(3, new Label("Loader Version:"), loaderVersionBox);
-        grid.add(status, 0, 4, 2, 1);
+        CheckBox boostBox = new CheckBox("⚡ Install FPS boost mods (Sodium, Lithium…)");
+        boostBox.setSelected(true);
+        boostBox.setVisible(false);
+        boostBox.setManaged(false);
+
+        grid.addRow(0, formLabel("Name:"), nameField);
+        grid.addRow(1, formLabel("Minecraft Version:"), versionBox);
+        grid.addRow(2, formLabel("Mod Loader:"), loaderBox);
+        grid.addRow(3, formLabel("Loader Version:"), loaderVersionBox);
+        grid.add(boostBox, 1, 4);
+        grid.add(status, 0, 5, 2, 1);
 
         Button createBtn = new Button("Create");
+        createBtn.getStyleClass().add("launch-btn");
         createBtn.setDisable(true);
         Button cancelBtn = new Button("Cancel");
+        cancelBtn.getStyleClass().add("filter-btn");
         cancelBtn.setOnAction(e -> dialog.close());
 
         HBox buttons = new HBox(10, createBtn, cancelBtn);
         buttons.setAlignment(Pos.CENTER_RIGHT);
-        grid.add(buttons, 0, 5, 2, 1);
+        grid.add(buttons, 0, 6, 2, 1);
 
         VersionManifest manifest = new VersionManifest();
         ModLoaderApi loaderApi = new ModLoaderApi();
@@ -99,9 +110,8 @@ public class AddInstanceDialog {
                     switch (loader) {
                         case "Fabric": return loaderApi.fetchFabricLoaderVersions();
                         case "Quilt": return loaderApi.fetchQuiltLoaderVersions();
-                        case "Forge":
-                            String recommended = loaderApi.fetchForgeRecommended(mcVersion.id);
-                            return recommended != null ? List.of(recommended) : List.<String>of();
+                        case "Forge": return loaderApi.fetchForgeVersions(mcVersion.id);
+                        case "NeoForge": return loaderApi.fetchNeoForgeVersions(mcVersion.id);
                         default: return List.<String>of();
                     }
                 } catch (Exception e) {
@@ -113,16 +123,28 @@ public class AddInstanceDialog {
                     loaderVersionBox.setValue(versionsList.get(0));
                     loaderVersionBox.setDisable(false);
                     loaderVersionBox.setPromptText("Select version");
+                    status.setText("");
                 } else {
                     loaderVersionBox.setPromptText("No builds available for this MC version");
                 }
             })).exceptionally(ex -> {
-                Platform.runLater(() -> loaderVersionBox.setPromptText("Failed to load"));
+                Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                System.err.println("[Volex] Loader version fetch failed (" + loader + "): " + cause);
+                Platform.runLater(() -> {
+                    loaderVersionBox.setPromptText("Failed to load");
+                    status.setText(loader + " versions unavailable: " + cause.getMessage());
+                });
                 return null;
             });
         };
 
-        loaderBox.setOnAction(e -> refreshLoaderVersions.run());
+        loaderBox.setOnAction(e -> {
+            refreshLoaderVersions.run();
+            boolean moddable = loaderBox.getValue().equals("Fabric")
+                    || loaderBox.getValue().equals("Quilt");
+            boostBox.setVisible(moddable);
+            boostBox.setManaged(moddable);
+        });
         versionBox.setOnAction(e -> refreshLoaderVersions.run());
 
         Runnable validate = () -> {
@@ -146,10 +168,32 @@ public class AddInstanceDialog {
                 instance.modLoaderVersion = loaderVersionBox.getValue();
             }
             onCreate.accept(instance);
+
+            if (boostBox.isVisible() && boostBox.isSelected()) {
+                Thread boostThread = new Thread(() -> {
+                    try {
+                        var result = gg.velox.launcher.game.FpsOptimizer.install(instance, p -> {});
+                        Toast.show("⚡ " + instance.name + ": " + result.summary());
+                    } catch (Exception ex) {
+                        Toast.error("FPS mods failed — use ⚡ on the card to retry");
+                    }
+                }, "new-instance-boost");
+                boostThread.setDaemon(true);
+                boostThread.start();
+            }
             dialog.close();
         });
 
-        dialog.setScene(new Scene(grid));
+        Scene scene = new Scene(grid);
+        scene.getStylesheets().add(Objects.requireNonNull(
+                AddInstanceDialog.class.getResource("/css/velox.css")).toExternalForm());
+        dialog.setScene(scene);
         dialog.show();
+    }
+
+    private static Label formLabel(String text) {
+        Label l = new Label(text);
+        l.getStyleClass().add("form-label");
+        return l;
     }
 }
